@@ -1,0 +1,9 @@
+click>=8.1.7
+fastapi
+loguru>=0.7.2
+magika>=0.6.2,<1.1.0
+packaging
+pytest
+python-multipart
+uvicorn
+

@@ -9,8 +9,8 @@ lang:
     dict: ppocrv5_dict.txt
   ch:
     det: ch_PP-OCRv5_det_infer.pth
-    rec: ch_PP-OCRv4_rec_server_doc_infer.pth
-    dict: ppocrv4_doc_dict.txt
+    rec: ch_PP-OCRv5_rec_server_infer.pth
+    dict: ppocrv5_dict.txt
   korean:
     det: ch_PP-OCRv5_det_infer.pth
     rec: korean_PP-OCRv5_rec_infer.pth

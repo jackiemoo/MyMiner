@@ -23,6 +23,7 @@ from ...utils.ocr_utils import (
     get_ocr_result_list,
     OcrConfidence,
     get_rotate_crop_image_for_text_rec,
+    build_ocr_chars,
 )
 from ...utils.pdf_image_tools import get_crop_np_img
 
@@ -783,7 +784,12 @@ class BatchAnalyze:
                         det_db_box_thresh=0.3,
                         lang=lang
                     )
-                    ocr_res_list = ocr_model.ocr(img_crop_list, det=False, tqdm_enable=True)[0]
+                    ocr_res_list = ocr_model.ocr(
+                        img_crop_list,
+                        det=False,
+                        tqdm_enable=True,
+                        return_char_info=True,
+                    )[0]
 
                     # Verify we have matching counts
                     assert len(ocr_res_list) == len(
@@ -792,9 +798,22 @@ class BatchAnalyze:
                     items_to_remove = []
                     # Process OCR results for this language
                     for index, (page_layout_res, layout_res_item) in enumerate(need_ocr_lists_by_lang[lang]):
-                        ocr_text, ocr_score = ocr_res_list[index]
+                        rec_result = ocr_res_list[index]
+                        if isinstance(rec_result, dict):
+                            ocr_text = rec_result.get("text", "")
+                            ocr_score = rec_result.get("score", 0.0)
+                            char_info = rec_result.get("char_info")
+                        else:
+                            ocr_text, ocr_score = rec_result
+                            char_info = None
                         layout_res_item['text'] = ocr_text
                         layout_res_item['score'] = float(f"{ocr_score:.3f}")
+                        if char_info:
+                            line_polygon = layout_res_item.get("poly")
+                            if line_polygon is None:
+                                x0, y0, x1, y1 = layout_res_item["bbox"]
+                                line_polygon = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+                            layout_res_item["chars"] = build_ocr_chars(char_info, line_polygon)
                         should_remove = False
                         if ocr_score < OcrConfidence.min_confidence:
                             should_remove = True

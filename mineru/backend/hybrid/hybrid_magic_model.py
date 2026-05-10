@@ -72,14 +72,15 @@ class MagicModel:
                     )
             for ocr_res in self.page_ocr_res:
                 ocr_res["bbox"] = self.cal_real_bbox(ocr_res["bbox"])
-                page_text_inline_formula_spans.append(
-                    {
-                        "bbox": ocr_res["bbox"],
-                        "type": ContentType.TEXT,
-                        "content": ocr_res["text"],
-                        "score": ocr_res["score"],
-                    }
-                )
+                ocr_span = {
+                    "bbox": ocr_res["bbox"],
+                    "type": ContentType.TEXT,
+                    "content": ocr_res["text"],
+                    "score": ocr_res["score"],
+                }
+                if ocr_res.get("chars"):
+                    ocr_span["chars"] = self.cal_real_chars(ocr_res["chars"])
+                page_text_inline_formula_spans.append(ocr_span)
             if not _ocr_enable:
                 virtual_block = [0, 0, width, height, None, None, None, "text"]
                 page_text_inline_formula_spans = txt_spans_extract(
@@ -397,6 +398,20 @@ class MagicModel:
         if y_2 < y_1:
             y_1, y_2 = y_2, y_1
         return (x_1, y_1, x_2, y_2)
+
+    def cal_real_chars(self, chars):
+        real_chars = []
+        for char_item in chars or []:
+            item = dict(char_item)
+            if item.get("bbox"):
+                item["bbox"] = list(self.cal_real_bbox(item["bbox"]))
+            if item.get("polygon"):
+                item["polygon"] = [
+                    [int(point[0] * self.width), int(point[1] * self.height)]
+                    for point in item["polygon"]
+                ]
+            real_chars.append(item)
+        return real_chars
 
     def get_list_blocks(self):
         return self.list_blocks

@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hybridocr"
+version = "0.1.0a0"
+description = "Standalone HybridOCR project migrated from MinerU custom VLM layout API"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+license = { text = "AGPL-3.0" }
+dependencies = [
+    "boto3>=1.28.43",
+    "click>=8.1.7",
+    "loguru>=0.7.2",
+    "numpy>=1.21.6",
+    "pdfminer.six>=20251230",
+    "tqdm>=4.67.1",
+    "requests",
+    "httpx",
+    "httpx-retries",
+    "aiofiles",
+    "pydantic",
+    "pillow>=11.0.0",
+    "pypdfium2>=4.30.0",
+    "pypdf>=5.6.0",
+    "reportlab",
+    "pdftext>=0.6.3",
+    "modelscope>=1.26.0",
+    "huggingface-hub>=0.32.4",
+    "json-repair>=0.46.2",
+    "opencv-python>=4.11.0.86",
+    "fast-langdetect>=0.2.3,<0.3.0",
+    "scikit-image>=0.25.0,<1.0.0",
+    "openai>=1.70.0,<3",
+    "beautifulsoup4>=4.13.5,<5",
+    "magika>=0.6.2,<1.1.0",
+    "qwen-vl-utils>=0.0.14,<1",
+    "python-docx>=1.2.0,<2",
+    "pypptx-with-oxml>=1.0.3,<2",
+    "mammoth>=1.11.0,<2",
+    "pylatexenc>=2.10,<3",
+    "lxml>=4.0.0,<7.0.0",
+    "pandas>=2.3.3,<3",
+    "openpyxl>=3.1.5,<4",
+    "fastapi",
+    "python-multipart",
+    "uvicorn",
+]
+
+[project.scripts]
+hybridocr-api = "hybridocr.app:main"
+
+[tool.setuptools.packages.find]
+include = ["hybridocr*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"hybridocr.model.utils.pytorchocr.utils" = ["resources/**"]
+
+[tool.setuptools]
+include-package-data = true
+zip-safe = false
+

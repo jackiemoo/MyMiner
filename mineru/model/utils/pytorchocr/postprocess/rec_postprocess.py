@@ -181,15 +181,72 @@ class CTCLabelDecode(BaseRecLabelDecode):
         super(CTCLabelDecode, self).__init__(character_dict_path,
                                              use_space_char)
 
-    def __call__(self, preds, label=None, return_word_box=False, *args, **kwargs):
+    def decode_char_info(self, text_index, text_prob=None, valid_width_ratios=None):
+        """按 CTC 去重规则恢复字符级置信度和对应时间步。"""
+        result_list = []
+        batch_size = text_index.shape[0]
+        blank_word = self.get_ignored_tokens()[0]
+        for batch_idx in range(batch_size):
+            probs = None if text_prob is None else np.array(text_prob[batch_idx])
+            sequence = text_index[batch_idx]
+
+            final_mask = sequence != blank_word
+            duplicate_mask = np.insert(sequence[1:] != sequence[:-1], 0, True)
+            final_mask &= duplicate_mask
+
+            sequence = sequence[final_mask]
+            probs = None if probs is None else probs[final_mask]
+            timesteps = np.where(final_mask)[0]
+
+            chars = []
+            for char_index, (char_id, timestep) in enumerate(zip(sequence, timesteps)):
+                score = 1.0 if probs is None else float(probs[char_index])
+                chars.append({
+                    "index": int(char_index),
+                    "char": str(self.character[int(char_id)]),
+                    "score": score,
+                    "timestep": int(timestep),
+                })
+
+            valid_width_ratio = 1.0
+            if valid_width_ratios is not None and batch_idx < len(valid_width_ratios):
+                valid_width_ratio = float(valid_width_ratios[batch_idx])
+
+            result_list.append({
+                "text": "".join(item["char"] for item in chars),
+                "score": float(np.mean(probs)) if probs is not None and len(probs) > 0 else 1.0,
+                "chars": chars,
+                "timesteps": [int(step) for step in timesteps.tolist()],
+                "total_steps": int(text_index.shape[1]),
+                "effective_col_num": float(text_index.shape[1] * valid_width_ratio),
+            })
+        return result_list
+
+    def __call__(self, preds, label=None, return_word_box=False, return_char_info=False, *args, **kwargs):
         preds_prob, preds_idx = preds.max(axis=2)
+        text_index = preds_idx.cpu().numpy()
+        text_prob = preds_prob.float().cpu().numpy()
         text = self.decode(
-            preds_idx.cpu().numpy(),
-            preds_prob.float().cpu().numpy(),
+            text_index,
+            text_prob,
             is_remove_duplicate=True,
             return_word_box=return_word_box,
         )
-        if return_word_box:
+        if return_char_info:
+            char_info = self.decode_char_info(
+                text_index,
+                text_prob,
+                valid_width_ratios=kwargs.get("valid_width_ratios"),
+            )
+            text = [
+                {
+                    "text": rec_text,
+                    "score": float(rec_score),
+                    "char_info": char_data,
+                }
+                for (rec_text, rec_score), char_data in zip(text, char_info)
+            ]
+        if return_word_box and not return_char_info:
             for rec_idx, rec in enumerate(text):
                 wh_ratio = kwargs["wh_ratio_list"][rec_idx]
                 max_wh_ratio = kwargs["max_wh_ratio"]

@@ -143,6 +143,13 @@ def get_model_params(lang, config):
         raise Exception (f'Language {lang} not supported')
 
 
+def unpack_rec_result(rec_result):
+    if isinstance(rec_result, dict):
+        return rec_result.get("text", ""), rec_result.get("score", 0.0), rec_result.get("char_info")
+    text, score = rec_result
+    return text, score, None
+
+
 root_dir = os.path.join(Path(__file__).resolve().parent.parent, 'utils')
 DEFAULT_SEAL_DEBUG_DIR = os.path.join(
     Path(__file__).resolve().parents[3],
@@ -274,7 +281,7 @@ class PytorchPaddleOCR(TextSystem):
                 "crop_path": crop_name,
             }
             if rec_res is not None and index < len(rec_res):
-                text, score = rec_res[index]
+                text, score, _ = unpack_rec_result(rec_res[index])
                 record["text"] = text
                 record["score"] = float(score)
             records.append(record)
@@ -289,6 +296,7 @@ class PytorchPaddleOCR(TextSystem):
             mfd_res=None,
             tqdm_enable=False,
             tqdm_desc="OCR-rec Predict",
+            return_char_info=False,
             ):
         assert isinstance(img, (np.ndarray, list, str, bytes))
         if isinstance(img, list) and det == True:
@@ -302,7 +310,11 @@ class PytorchPaddleOCR(TextSystem):
                 ocr_res = []
                 for img in imgs:
                     img = preprocess_image(img)
-                    dt_boxes, rec_res = self.__call__(img, mfd_res=mfd_res)
+                    dt_boxes, rec_res = self.__call__(
+                        img,
+                        mfd_res=mfd_res,
+                        return_char_info=return_char_info,
+                    )
                     if not dt_boxes and not rec_res:
                         ocr_res.append(None)
                         continue
@@ -338,12 +350,17 @@ class PytorchPaddleOCR(TextSystem):
                     if not isinstance(img, list):
                         img = preprocess_image(img)
                         img = [img]
-                    rec_res, elapse = self.text_recognizer(img, tqdm_enable=tqdm_enable, tqdm_desc=tqdm_desc)
+                    rec_res, elapse = self.text_recognizer(
+                        img,
+                        tqdm_enable=tqdm_enable,
+                        tqdm_desc=tqdm_desc,
+                        return_char_info=return_char_info,
+                    )
                     # logger.debug("rec_res num  : {}, elapsed : {}".format(len(rec_res), elapse))
                     ocr_res.append(rec_res)
                 return ocr_res
 
-    def __call__(self, img, mfd_res=None):
+    def __call__(self, img, mfd_res=None, return_char_info=False):
 
         if img is None:
             logger.debug("no valid image provided")
@@ -380,14 +397,17 @@ class PytorchPaddleOCR(TextSystem):
                 img_crop = get_rotate_crop_image_for_text_rec(ori_im, tmp_box)
                 img_crop_list.append(img_crop)
 
-        rec_res, elapse = self.text_recognizer(img_crop_list)
+        rec_res, elapse = self.text_recognizer(
+            img_crop_list,
+            return_char_info=return_char_info,
+        )
         # logger.debug("rec_res num  : {}, elapsed : {}".format(len(rec_res), elapse))
         if self.is_seal:
             self._dump_seal_debug_artifacts(ori_im, dt_boxes, img_crop_list, rec_res)
 
         filter_boxes, filter_rec_res = [], []
         for box, rec_result in zip(dt_boxes, rec_res):
-            text, score = rec_result
+            _text, score, _char_info = unpack_rec_result(rec_result)
             if score >= self.drop_score:
                 filter_boxes.append(box)
                 filter_rec_res.append(rec_result)

@@ -31,7 +31,7 @@ from mineru.utils.config_reader import get_device, get_processing_window_size
 from mineru.utils.enum_class import ImageType, NotExtractType
 from mineru.utils.model_utils import crop_img, get_vram, clean_memory
 from mineru.utils.ocr_utils import get_adjusted_mfdetrec_res, get_ocr_result_list, sorted_boxes, merge_det_boxes, \
-    update_det_boxes, OcrConfidence
+    update_det_boxes, OcrConfidence, build_ocr_chars
 from mineru.utils.pdf_classify import classify
 from mineru.utils.pdf_image_tools import (
     aio_load_images_from_pdf_bytes_range,
@@ -247,7 +247,52 @@ def normalize_bbox_to_unit(item, page_width, page_height):
             x1 / page_width,
             y1 / page_height,
         ]
+    already_normalized = (
+        0.0 <= x0 <= 1.0
+        and 0.0 <= y0 <= 1.0
+        and 0.0 <= x1 <= 1.0
+        and 0.0 <= y1 <= 1.0
+    )
     item['bbox'] = [round(min(max(v, 0), 1), 3) for v in normalized_bbox]
+    if item.get("_chars_normalized"):
+        return True
+    for char_item in item.get("chars", []):
+        char_bbox = char_item.get("bbox")
+        if char_bbox and len(char_bbox) == 4:
+            x0, y0, x1, y1 = [float(v) for v in char_bbox]
+            if already_normalized and all(0.0 <= v <= 1.0 for v in [x0, y0, x1, y1]):
+                char_item["bbox"] = [round(min(max(v, 0), 1), 3) for v in [x0, y0, x1, y1]]
+            else:
+                char_item["bbox"] = [
+                    round(min(max(x0 / page_width, 0), 1), 3),
+                    round(min(max(y0 / page_height, 0), 1), 3),
+                    round(min(max(x1 / page_width, 0), 1), 3),
+                    round(min(max(y1 / page_height, 0), 1), 3),
+                ]
+        char_polygon = char_item.get("polygon")
+        if char_polygon:
+            polygon_already_normalized = all(
+                0.0 <= float(point[0]) <= 1.0 and 0.0 <= float(point[1]) <= 1.0
+                for point in char_polygon
+            )
+            if already_normalized and polygon_already_normalized:
+                char_item["polygon"] = [
+                    [
+                        round(min(max(float(point[0]), 0), 1), 3),
+                        round(min(max(float(point[1]), 0), 1), 3),
+                    ]
+                    for point in char_polygon
+                ]
+            else:
+                char_item["polygon"] = [
+                    [
+                        round(min(max(float(point[0]) / page_width, 0), 1), 3),
+                        round(min(max(float(point[1]) / page_height, 0), 1), 3),
+                    ]
+                    for point in char_polygon
+                ]
+    if item.get("chars"):
+        item["_chars_normalized"] = True
     return True
 
 
@@ -355,7 +400,12 @@ def _process_ocr_and_formulas(
                     img_crop_list.append(ocr_res.pop('np_img'))
         if len(img_crop_list) > 0:
             # Process OCR
-            ocr_result_list = hybrid_pipeline_model.ocr_model.ocr(img_crop_list, det=False, tqdm_enable=True)[0]
+            ocr_result_list = hybrid_pipeline_model.ocr_model.ocr(
+                img_crop_list,
+                det=False,
+                tqdm_enable=True,
+                return_char_info=True,
+            )[0]
 
             # Verify we have matching counts
             assert len(ocr_result_list) == len(need_ocr_list), f'ocr_result_list: {len(ocr_result_list)}, need_ocr_list: {len(need_ocr_list)}'
@@ -363,9 +413,23 @@ def _process_ocr_and_formulas(
             items_to_remove = []
             # Process OCR results for this language
             for index, (page_ocr_res_list, need_ocr_res) in enumerate(need_ocr_list):
-                ocr_text, ocr_score = ocr_result_list[index]
+                rec_result = ocr_result_list[index]
+                if isinstance(rec_result, dict):
+                    ocr_text = rec_result.get("text", "")
+                    ocr_score = rec_result.get("score", 0.0)
+                    char_info = rec_result.get("char_info")
+                else:
+                    ocr_text, ocr_score = rec_result
+                    char_info = None
                 need_ocr_res['text'] = ocr_text
                 need_ocr_res['score'] = float(f"{ocr_score:.3f}")
+                if char_info:
+                    line_polygon = need_ocr_res.get("poly")
+                    if line_polygon is None and need_ocr_res.get("bbox") is not None:
+                        x0, y0, x1, y1 = need_ocr_res["bbox"]
+                        line_polygon = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+                    if line_polygon is not None:
+                        need_ocr_res["chars"] = build_ocr_chars(char_info, line_polygon)
                 should_remove = False
                 if ocr_score < OcrConfidence.min_confidence:
                     should_remove = True

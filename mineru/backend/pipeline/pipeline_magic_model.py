@@ -304,6 +304,28 @@ class MagicModel:
         for need_remove in need_remove_list:
             layout_dets.remove(need_remove)
 
+    def __fix_chars_axis(self, chars):
+        fixed_chars = []
+        for char_item in chars or []:
+            item = dict(char_item)
+            if item.get("bbox"):
+                item["bbox"] = [
+                    int(item["bbox"][0] / self.__scale),
+                    int(item["bbox"][1] / self.__scale),
+                    int(item["bbox"][2] / self.__scale),
+                    int(item["bbox"][3] / self.__scale),
+                ]
+            if item.get("polygon"):
+                item["polygon"] = [
+                    [
+                        int(point[0] / self.__scale),
+                        int(point[1] / self.__scale),
+                    ]
+                    for point in item["polygon"]
+                ]
+            fixed_chars.append(item)
+        return fixed_chars
+
     def __post_process(self):
         next_index = 1
         layout_dets = self.__page_model_info["layout_dets"]
@@ -319,12 +341,15 @@ class MagicModel:
                 continue
 
             if self.__is_ocr_text_block(layout_det):
-                self.page_ocr_res.append({
+                ocr_span = {
                     "bbox": layout_det["bbox"],
                     "type": ContentType.TEXT,
                     "content": layout_det["text"],
                     "score": layout_det["score"],
-                })
+                }
+                if layout_det.get("chars"):
+                    ocr_span["chars"] = self.__fix_chars_axis(layout_det["chars"])
+                self.page_ocr_res.append(ocr_span)
                 continue
 
             if "index" in layout_det:

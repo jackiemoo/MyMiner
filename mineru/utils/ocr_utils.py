@@ -136,6 +136,93 @@ def points_to_bbox(points):
     return [x0, y0, x1, y1]
 
 
+def polygon_to_bbox(polygon):
+    """将多边形坐标转换为外接 bbox。"""
+    xs = [point[0] for point in polygon]
+    ys = [point[1] for point in polygon]
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
+def interpolate_point(start, end, ratio):
+    return start + (end - start) * ratio
+
+
+def is_vertical_text_polygon(polygon):
+    points = np.asarray(polygon, dtype=np.float32)
+    width = float(np.linalg.norm(points[1] - points[0]))
+    height = float(np.linalg.norm(points[3] - points[0]))
+    if width <= 0:
+        return True
+    return (height / width) > TEXT_REC_ROTATE_RATIO
+
+
+def build_char_polygons(line_polygon, timesteps, effective_col_num):
+    """根据 CTC 时间步在线框内插值得到字符级四点框。"""
+    if not timesteps or effective_col_num <= 0:
+        return []
+
+    points = np.asarray(line_polygon, dtype=np.float32)
+    vertical = is_vertical_text_polygon(line_polygon)
+    centers = [(step + 0.5) / effective_col_num for step in timesteps]
+    polygons = []
+
+    for index, center in enumerate(centers):
+        if len(centers) == 1:
+            half_span = 0.5 / effective_col_num
+        elif index == 0:
+            half_span = (centers[1] - centers[0]) / 2.0
+        elif index == len(centers) - 1:
+            half_span = (centers[-1] - centers[-2]) / 2.0
+        else:
+            left_half = (centers[index] - centers[index - 1]) / 2.0
+            right_half = (centers[index + 1] - centers[index]) / 2.0
+            half_span = min(left_half, right_half)
+
+        start_ratio = max(0.0, center - half_span)
+        end_ratio = min(1.0, center + half_span)
+
+        if vertical:
+            top_left = interpolate_point(points[0], points[3], start_ratio)
+            bottom_left = interpolate_point(points[0], points[3], end_ratio)
+            bottom_right = interpolate_point(points[1], points[2], end_ratio)
+            top_right = interpolate_point(points[1], points[2], start_ratio)
+            char_polygon = [top_left, bottom_left, bottom_right, top_right]
+        else:
+            top_left = interpolate_point(points[0], points[1], start_ratio)
+            top_right = interpolate_point(points[0], points[1], end_ratio)
+            bottom_right = interpolate_point(points[3], points[2], end_ratio)
+            bottom_left = interpolate_point(points[3], points[2], start_ratio)
+            char_polygon = [top_left, top_right, bottom_right, bottom_left]
+
+        polygons.append(
+            [[int(round(x)), int(round(y))] for x, y in np.asarray(char_polygon)]
+        )
+
+    return polygons
+
+
+def build_ocr_chars(char_info, line_polygon):
+    if not char_info:
+        return []
+
+    char_items = char_info.get("chars", [])
+    char_polygons = build_char_polygons(
+        line_polygon=line_polygon,
+        timesteps=char_info.get("timesteps", []),
+        effective_col_num=char_info.get("effective_col_num", 0),
+    )
+    if len(char_items) != len(char_polygons):
+        return []
+
+    result = []
+    for char_item, char_polygon in zip(char_items, char_polygons):
+        item = dict(char_item)
+        item["polygon"] = char_polygon
+        item["bbox"] = polygon_to_bbox(char_polygon)
+        result.append(item)
+    return result
+
+
 def merge_intervals(intervals):
     # Sort the intervals based on the start value
     intervals.sort(key=lambda x: x[0])
@@ -346,10 +433,17 @@ def get_ocr_result_list(
     for box_ocr_res in ocr_res:
         img_crop = None
         need_ocr_rec = False
+        char_info = None
 
         if len(box_ocr_res) == 2:
             p1, p2, p3, p4 = box_ocr_res[0]
-            text, score = box_ocr_res[1]
+            rec_result = box_ocr_res[1]
+            if isinstance(rec_result, dict):
+                text = rec_result.get("text", "")
+                score = rec_result.get("score", 0.0)
+                char_info = rec_result.get("char_info")
+            else:
+                text, score = rec_result
             # logger.info(f"text: {text}, score: {score}")
             if score < OcrConfidence.min_confidence:  # 过滤低置信度的结果
                 continue
@@ -388,17 +482,21 @@ def get_ocr_result_list(
         p2 = [p2[0] - paste_x + xmin, p2[1] - paste_y + ymin]
         p3 = [p3[0] - paste_x + xmin, p3[1] - paste_y + ymin]
         p4 = [p4[0] - paste_x + xmin, p4[1] - paste_y + ymin]
+        restored_poly = [p1, p2, p3, p4]
 
-        bbox = normalize_to_int_bbox([p1, p2, p3, p4])
+        bbox = normalize_to_int_bbox(restored_poly)
         if bbox is None:
             continue
 
         ocr_item = {
             "label": "ocr_text",
             "bbox": bbox,
+            "poly": restored_poly,
             "score": 1.0 if ocr_enable else float(round(score, 2)),
             "text": text,
         }
+        if char_info:
+            ocr_item["chars"] = build_ocr_chars(char_info, restored_poly)
         if need_ocr_rec:
             ocr_item["np_img"] = img_crop
             ocr_item["lang"] = lang

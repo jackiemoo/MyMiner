@@ -144,6 +144,22 @@ class TextRecognizer(BaseOCRV20):
         padding_im[:, :, 0:resized_w] = resized_image.transpose((2, 0, 1))
         return padding_im
 
+    def get_ctc_valid_width_ratio(self, img, max_wh_ratio):
+        imgC, imgH, imgW = self.rec_image_shape
+        if self.rec_algorithm in ["SVTR", "SRN", "RARE", "NRTR", "SAR", "CAN", "RFL", "ViTSTR"]:
+            return 1.0
+
+        max_wh_ratio = max(max_wh_ratio, imgW / imgH)
+        padded_w = int(imgH * max_wh_ratio)
+        padded_w = max(min(padded_w, self.limited_max_width), self.limited_min_width)
+        h, w = img.shape[:2]
+        ratio = w / float(h)
+        ratio_imgH = max(math.ceil(imgH * ratio), self.limited_min_width)
+        resized_w = min(padded_w, int(ratio_imgH))
+        if padded_w <= 0:
+            return 1.0
+        return max(0.0, min(1.0, resized_w / float(padded_w)))
+
     def resize_norm_img_svtr(self, img, image_shape):
 
         imgC, imgH, imgW = image_shape
@@ -288,7 +304,7 @@ class TextRecognizer(BaseOCRV20):
 
         return img
 
-    def __call__(self, img_list, tqdm_enable=False, tqdm_desc="OCR-rec Predict"):
+    def __call__(self, img_list, tqdm_enable=False, tqdm_desc="OCR-rec Predict", return_char_info=False):
         img_num = len(img_list)
         # Calculate the aspect ratio of all text bars
         width_list = []
@@ -307,6 +323,7 @@ class TextRecognizer(BaseOCRV20):
             for beg_img_no in range(0, img_num, batch_num):
                 end_img_no = min(img_num, beg_img_no + batch_num)
                 norm_img_batch = []
+                valid_width_ratios = []
                 max_wh_ratio = width_list[indices[end_img_no - 1]]
                 for ino in range(beg_img_no, end_img_no):
                     if self.rec_algorithm == "SAR":
@@ -352,6 +369,9 @@ class TextRecognizer(BaseOCRV20):
                                                         max_wh_ratio)
                         norm_img = norm_img[np.newaxis, :]
                         norm_img_batch.append(norm_img)
+                    valid_width_ratios.append(
+                        self.get_ctc_valid_width_ratio(img_list[indices[ino]], max_wh_ratio)
+                    )
                 norm_img_batch = np.concatenate(norm_img_batch)
                 norm_img_batch = norm_img_batch.copy()
 
@@ -418,7 +438,11 @@ class TextRecognizer(BaseOCRV20):
                         preds = self.net(inp)
 
                 with torch.no_grad():
-                    rec_result = self.postprocess_op(preds)
+                    rec_result = self.postprocess_op(
+                        preds,
+                        return_char_info=return_char_info,
+                        valid_width_ratios=valid_width_ratios,
+                    )
 
                 for rno in range(len(rec_result)):
                     rec_res[indices[beg_img_no + rno]] = rec_result[rno]
@@ -431,8 +455,14 @@ class TextRecognizer(BaseOCRV20):
 
         # Fix NaN values in recognition results
         for i in range(len(rec_res)):
-            text, score = rec_res[i]
+            if isinstance(rec_res[i], dict):
+                score = rec_res[i].get("score", 0.0)
+            else:
+                text, score = rec_res[i]
             if isinstance(score, float) and math.isnan(score):
-                rec_res[i] = (text, 0.0)
+                if isinstance(rec_res[i], dict):
+                    rec_res[i]["score"] = 0.0
+                else:
+                    rec_res[i] = (text, 0.0)
 
         return rec_res, elapse
