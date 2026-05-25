@@ -33,10 +33,9 @@ VLM_BACKEND_OPTIONS = Literal[
     "http-client",
     "vllm-engine",
     "lmdeploy-engine",
-    "transformers",
-    "mlx-engine",
 ]
 FALLBACK_BACKEND_OPTIONS = Literal["none", "ocr", "qwen"]
+CHAR_SCORE_RETRY_MODEL_OPTIONS = Literal["inner_vlm", "fallback_model", "native"]
 DOCX_SUFFIXES = ["docx"]
 CUSTOM_API_PROTOCOL_VERSION = "1.0"
 
@@ -534,6 +533,11 @@ async def _parse_request_impl(
     text_score_threshold: float,
     table_score_threshold: float,
     equation_score_threshold: float,
+    char_score_threshold: float,
+    char_score_retry_scale: float,
+    char_score_retry_model: CHAR_SCORE_RETRY_MODEL_OPTIONS,
+    char_score_retry_chars: str | None,
+    char_score_retry_dump_enable: bool,
     enable_fallback: bool,
     fallback_backend: FALLBACK_BACKEND_OPTIONS,
     fallback_model_url: str | None,
@@ -596,12 +600,18 @@ async def _parse_request_impl(
         normalized_fallback_model_url = _normalize_optional_text(fallback_model_url)
         normalized_fallback_api_key = _normalize_optional_text(fallback_api_key)
         normalized_fallback_model_name = _normalize_optional_text(fallback_model_name)
+        normalized_char_score_retry_model = _normalize_optional_text(char_score_retry_model) or "inner_vlm"
         normalized_crop_dump_dir = _normalize_optional_text(crop_dump_dir)
 
         if enable_fallback and normalized_fallback_backend == "qwen" and not normalized_fallback_model_url:
             raise HTTPException(
                 status_code=400,
                 detail="启用 qwen fallback 时必须提供 `fallback_model_url`。",
+            )
+        if normalized_char_score_retry_model == "fallback_model" and not normalized_fallback_model_url:
+            raise HTTPException(
+                status_code=400,
+                detail="字符级低分重识别使用 fallback_model 时必须提供 `fallback_model_url`。",
             )
 
         try:
@@ -619,6 +629,11 @@ async def _parse_request_impl(
                 text_score_threshold=text_score_threshold,
                 table_score_threshold=table_score_threshold,
                 equation_score_threshold=equation_score_threshold,
+                char_score_threshold=char_score_threshold,
+                char_score_retry_scale=char_score_retry_scale,
+                char_score_retry_model=normalized_char_score_retry_model,
+                char_score_retry_chars=char_score_retry_chars,
+                char_score_retry_dump_enable=char_score_retry_dump_enable,
                 enable_fallback=enable_fallback,
                 fallback_backend=normalized_fallback_backend,
                 fallback_model_url=normalized_fallback_model_url,
@@ -673,14 +688,25 @@ async def custom_vlm_layout_atom_parse(
     formula_enable: bool = Form(True),
     table_enable: bool = Form(True),
     vlm_backend: VLM_BACKEND_OPTIONS = Form(
-        "auto-engine",
-        description="VLM 后端，可选：auto-engine / http-client / vllm-engine / lmdeploy-engine / transformers / mlx-engine",
+        "http-client",
+        description="VLM 后端，可选：auto-engine / http-client / vllm-engine / lmdeploy-engine",
     ),
     vlm_model_path: str | None = Form(""),
-    vlm_server_url: str | None = Form(""),
+    vlm_server_url: str | None = Form("http://127.0.0.1:8001"),
     text_score_threshold: float = Form(0.8),
     table_score_threshold: float = Form(0.7),
     equation_score_threshold: float = Form(0.5),
+    char_score_threshold: float = Form(0.9, description="字符级 atom score 阈值，文本块任一字符低于该值会触发放大重识别"),
+    char_score_retry_scale: float = Form(2.0, description="字符低分触发后 block 图片的额外放大倍数"),
+    char_score_retry_model: CHAR_SCORE_RETRY_MODEL_OPTIONS = Form(
+        "inner_vlm",
+        description="字符低分重识别模型，可选：inner_vlm / fallback_model / native",
+    ),
+    char_score_retry_chars: str | None = Form(
+        "0,O,o,1,I,l",
+        description="字符低分重试触发字符集合，使用英文逗号分隔；为空表示任意有效低分字符都触发",
+    ),
+    char_score_retry_dump_enable: bool = Form(False, description="是否保存字符低分重识别的临时放大图到 /tmp/char_score_retry_image"),
     enable_fallback: bool = Form(False),
     fallback_backend: FALLBACK_BACKEND_OPTIONS = Form(
         "none",
@@ -721,6 +747,11 @@ async def custom_vlm_layout_atom_parse(
             text_score_threshold=text_score_threshold,
             table_score_threshold=table_score_threshold,
             equation_score_threshold=equation_score_threshold,
+            char_score_threshold=char_score_threshold,
+            char_score_retry_scale=char_score_retry_scale,
+            char_score_retry_model=char_score_retry_model,
+            char_score_retry_chars=char_score_retry_chars,
+            char_score_retry_dump_enable=char_score_retry_dump_enable,
             enable_fallback=enable_fallback,
             fallback_backend=fallback_backend,
             fallback_model_url=fallback_model_url,
@@ -762,6 +793,11 @@ async def custom_vlm_layout_atom_parse(
             text_score_threshold=text_score_threshold,
             table_score_threshold=table_score_threshold,
             equation_score_threshold=equation_score_threshold,
+            char_score_threshold=char_score_threshold,
+            char_score_retry_scale=char_score_retry_scale,
+            char_score_retry_model=char_score_retry_model,
+            char_score_retry_chars=char_score_retry_chars,
+            char_score_retry_dump_enable=char_score_retry_dump_enable,
             enable_fallback=enable_fallback,
             fallback_backend=fallback_backend,
             fallback_model_url=fallback_model_url,

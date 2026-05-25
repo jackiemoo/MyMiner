@@ -13,6 +13,7 @@ from .model_list import AtomicModel
 from ...utils.config_reader import (
     get_formula_enable,
     get_ocr_det_mask_inline_formula_enable,
+    get_seal_ocr_enable,
     get_table_enable,
 )
 from ...utils.bbox_utils import normalize_to_int_bbox
@@ -45,6 +46,7 @@ class BatchAnalyze:
         table_ori_cls_batch_enabled: bool | None = None,
         text_ocr_det_batch_enabled: bool | None = None,
         mask_inline_formula_for_ocr_det: bool = True,
+        seal_ocr_enable: bool = False,
     ):
         self.batch_ratio = batch_ratio
         self.formula_enable = get_formula_enable(formula_enable)
@@ -60,6 +62,7 @@ class BatchAnalyze:
         self.mask_inline_formula_for_ocr_det = (
             get_ocr_det_mask_inline_formula_enable(mask_inline_formula_for_ocr_det)
         )
+        self.seal_ocr_enable = get_seal_ocr_enable(seal_ocr_enable)
 
     @staticmethod
     def _apply_mask_boxes_to_image(
@@ -841,52 +844,53 @@ class BatchAnalyze:
 
                     total_processed += len(img_crop_list)
 
-        seal_ocr_items = []
-        for ocr_res_list_dict in ocr_res_list_all_page:
-            for layout_res_item in ocr_res_list_dict['layout_res']:
-                if layout_res_item.get("label") == "seal":
-                    seal_ocr_items.append((ocr_res_list_dict, layout_res_item))
+        if self.seal_ocr_enable:
+            seal_ocr_items = []
+            for ocr_res_list_dict in ocr_res_list_all_page:
+                for layout_res_item in ocr_res_list_dict['layout_res']:
+                    if layout_res_item.get("label") == "seal":
+                        seal_ocr_items.append((ocr_res_list_dict, layout_res_item))
 
-        seal_ocr_model = None
-        for ocr_res_list_dict, layout_res_item in tqdm(seal_ocr_items, desc="Seal Predict"):
-            np_img = ocr_res_list_dict['np_img']
-            image_h, image_w = np_img.shape[:2]
-            layout_res_item["text"] = ""
-            seal_bbox = normalize_to_int_bbox(
-                layout_res_item.get("bbox"),
-                image_size=(image_h, image_w),
-            )
-            if seal_bbox is None:
-                continue
-
-            x0, y0, x1, y1 = seal_bbox
-            seal_crop_rgb = np_img[y0:y1, x0:x1]
-            if seal_crop_rgb.size == 0:
-                continue
-
-            if seal_ocr_model is None:
-                seal_ocr_model = atom_model_manager.get_atom_model(
-                    atom_model_name=AtomicModel.OCR,
-                    lang="seal",
+            seal_ocr_model = None
+            for ocr_res_list_dict, layout_res_item in tqdm(seal_ocr_items, desc="Seal Predict"):
+                np_img = ocr_res_list_dict['np_img']
+                image_h, image_w = np_img.shape[:2]
+                layout_res_item["text"] = ""
+                seal_bbox = normalize_to_int_bbox(
+                    layout_res_item.get("bbox"),
+                    image_size=(image_h, image_w),
                 )
-
-            seal_crop_bgr = cv2.cvtColor(seal_crop_rgb, cv2.COLOR_RGB2BGR)
-            seal_ocr_res = seal_ocr_model.ocr(seal_crop_bgr, det=True, rec=True)[0]
-            if not seal_ocr_res:
-                continue
-
-            seal_texts = []
-            for seal_item in seal_ocr_res:
-                if not seal_item or len(seal_item) != 2:
+                if seal_bbox is None:
                     continue
-                rec_result = seal_item[1]
-                if not rec_result or len(rec_result) < 1:
-                    continue
-                rec_text = rec_result[0]
-                if rec_text:
-                    seal_texts.append(rec_text)
 
-            layout_res_item["text"] = seal_texts
+                x0, y0, x1, y1 = seal_bbox
+                seal_crop_rgb = np_img[y0:y1, x0:x1]
+                if seal_crop_rgb.size == 0:
+                    continue
+
+                if seal_ocr_model is None:
+                    seal_ocr_model = atom_model_manager.get_atom_model(
+                        atom_model_name=AtomicModel.OCR,
+                        lang="seal",
+                    )
+
+                seal_crop_bgr = cv2.cvtColor(seal_crop_rgb, cv2.COLOR_RGB2BGR)
+                seal_ocr_res = seal_ocr_model.ocr(seal_crop_bgr, det=True, rec=True)[0]
+                if not seal_ocr_res:
+                    continue
+
+                seal_texts = []
+                for seal_item in seal_ocr_res:
+                    if not seal_item or len(seal_item) != 2:
+                        continue
+                    rec_result = seal_item[1]
+                    if not rec_result or len(rec_result) < 1:
+                        continue
+                    rec_text = rec_result[0]
+                    if rec_text:
+                        seal_texts.append(rec_text)
+
+                layout_res_item["text"] = seal_texts
 
         for ocr_res_list_dict in ocr_res_list_all_page:
             self._prune_empty_ocr_text_blocks(

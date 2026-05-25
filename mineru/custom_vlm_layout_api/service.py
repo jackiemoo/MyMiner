@@ -44,6 +44,28 @@ from .prompts import OCR_PROMPT
 
 DEFAULT_MIN_IMAGE_EDGE = 28
 DEFAULT_MAX_IMAGE_EDGE_RATIO = 50.0
+DEFAULT_CHAR_SCORE_THRESHOLD = 0.9
+DEFAULT_CHAR_SCORE_RETRY_SCALE = 2.0
+DEFAULT_CHAR_SCORE_RETRY_MODEL = "inner_vlm"
+DEFAULT_CHAR_SCORE_RETRY_CHARS = "0,O,o,1,I,l"
+CHAR_SCORE_RETRY_NATIVE_MODEL = "native"
+CHAR_SCORE_RETRY_EXTERNAL_MODEL = "fallback_model"
+CHAR_SCORE_RETRY_LEGACY_MODEL_ALIASES = {"qwen": CHAR_SCORE_RETRY_EXTERNAL_MODEL}
+CHAR_SCORE_RETRY_EXTERNAL_MODELS = {CHAR_SCORE_RETRY_EXTERNAL_MODEL}
+CHAR_SCORE_RETRY_MODELS = {DEFAULT_CHAR_SCORE_RETRY_MODEL, CHAR_SCORE_RETRY_NATIVE_MODEL, *CHAR_SCORE_RETRY_EXTERNAL_MODELS}
+MAX_LOW_CHAR_DEBUG_ITEMS = 20
+CHAR_SCORE_RETRY_DEBUG_DUMP_DIR = Path("/tmp/char_score_retry_image")
+LINE_RETRY_MIN_MATCH_SCORE = 0.62
+LINE_RETRY_MIN_MATCH_GAP = 0.05
+IGNORED_LOW_CHAR_SCORE_CHARS = set(
+    " \t\r\n"
+    ".,;:!?，。；：！？、"
+    "'\"`“”‘’"
+    "()[]{}（）【】《》<>"
+    "/\\|"
+    "-_—–~·•…"
+    "+=*#@&%^$"
+)
 SKIP_ATOM_SCORE_BLOCK_TYPES = {"footer", "page_number", "page_footnote"}
 QWEN_FALLBACK_TEXT_BLOCK_TYPES = {"header", "text", "title", "ref_text", "list", "index", "image", "image_body"}
 AGREEMENT_TEXT_BLOCK_TYPES = {"text", "title", "ref_text", "list", "index", "header"}
@@ -72,6 +94,11 @@ def run_vlm_layout_atom_parse(
     text_score_threshold: float = 0.8,
     table_score_threshold: float = 0.7,
     equation_score_threshold: float = 0.5,
+    char_score_threshold: float = DEFAULT_CHAR_SCORE_THRESHOLD,
+    char_score_retry_scale: float = DEFAULT_CHAR_SCORE_RETRY_SCALE,
+    char_score_retry_model: str = DEFAULT_CHAR_SCORE_RETRY_MODEL,
+    char_score_retry_chars: str | None = DEFAULT_CHAR_SCORE_RETRY_CHARS,
+    char_score_retry_dump_enable: bool = False,
     enable_fallback: bool = False,
     fallback_backend: str = "none",
     fallback_model_url: str | None = None,
@@ -101,6 +128,10 @@ def run_vlm_layout_atom_parse(
     """
     vlm_kwargs = vlm_kwargs or {}
     fallback_backend = str(fallback_backend or "none").strip().lower()
+    char_score_threshold = _validate_char_score_threshold(char_score_threshold)
+    char_score_retry_scale = _validate_char_score_retry_scale(char_score_retry_scale)
+    char_score_retry_model = _normalize_char_score_retry_model(char_score_retry_model)
+    char_score_retry_char_set = _parse_char_score_retry_chars(char_score_retry_chars)
     normalized_suffix_list = [
         str(item or "").strip().lower() for item in (file_suffix_list or [])
     ]
@@ -112,9 +143,16 @@ def run_vlm_layout_atom_parse(
     if fallback_backend not in {"none", "ocr", "qwen"}:
         raise ValueError(f"不支持的 fallback_backend: `{fallback_backend}`。当前支持: none / ocr / qwen")
     fallback_runner = None
-    if enable_fallback and fallback_backend == "qwen":
+    needs_external_fallback_runner = (
+        (enable_fallback and fallback_backend == "qwen")
+        or char_score_retry_model in CHAR_SCORE_RETRY_EXTERNAL_MODELS
+    )
+    if needs_external_fallback_runner:
         if not fallback_model_url:
-            raise ValueError("当 fallback_backend=qwen 且 enable_fallback=true 时，必须提供 fallback_model_url")
+            raise ValueError(
+                "当 fallback_backend=qwen 且 enable_fallback=true，"
+                "或 char_score_retry_model 使用 fallback_model 时，必须提供 fallback_model_url"
+            )
         fallback_runner = OpenAIFallbackRunner(
             FallbackConfig(
                 model_url=fallback_model_url,
@@ -131,7 +169,7 @@ def run_vlm_layout_atom_parse(
     if has_non_docx_input:
         normalized_backend = _normalize_vlm_backend(vlm_backend)
         logger.info(
-            "custom vlm_layout_atom_parse init vlm predictor, backend={}, model_path={}, server_url={}, model_source={}, fallback_enabled={}, fallback_backend={}, fallback_model_url={}, fallback_model_name={}",
+            "custom vlm_layout_atom_parse init vlm predictor, backend={}, model_path={}, server_url={}, model_source={}, fallback_enabled={}, fallback_backend={}, fallback_model_url={}, fallback_model_name={}, char_score_threshold={}, char_score_retry_scale={}, char_score_retry_model={}, char_score_retry_chars={}",
             normalized_backend,
             vlm_model_path,
             vlm_server_url if normalized_backend.endswith("client") else None,
@@ -140,6 +178,10 @@ def run_vlm_layout_atom_parse(
             fallback_backend,
             fallback_model_url,
             fallback_model_name,
+            char_score_threshold,
+            char_score_retry_scale,
+            char_score_retry_model,
+            _format_char_score_retry_chars(char_score_retry_char_set),
         )
         if normalized_backend.endswith("client") and not vlm_server_url:
             raise ValueError("当 vlm_backend 为 http-client 或 vlm-http-client 时，必须提供 vlm_server_url")
@@ -195,6 +237,12 @@ def run_vlm_layout_atom_parse(
                 text_score_threshold=text_score_threshold,
                 table_score_threshold=table_score_threshold,
                 equation_score_threshold=equation_score_threshold,
+                char_score_threshold=char_score_threshold,
+                char_score_retry_scale=char_score_retry_scale,
+                char_score_retry_model=char_score_retry_model,
+                char_score_retry_chars=char_score_retry_chars,
+                char_score_retry_char_set=char_score_retry_char_set,
+                char_score_retry_dump_enable=char_score_retry_dump_enable,
                 enable_fallback=enable_fallback,
                 fallback_backend=fallback_backend,
                 fallback_runner=fallback_runner,
@@ -404,6 +452,65 @@ def _normalize_vlm_backend(vlm_backend: str) -> str:
     return backend
 
 
+def _validate_char_score_threshold(value: float) -> float:
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("char_score_threshold 必须是 0 到 1 之间的数字") from exc
+    if not math.isfinite(threshold) or threshold < 0.0 or threshold > 1.0:
+        raise ValueError("char_score_threshold 必须是 0 到 1 之间的数字")
+    return threshold
+
+
+def _validate_char_score_retry_scale(value: float) -> float:
+    try:
+        scale = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("char_score_retry_scale 必须是不小于 1.0 的数字") from exc
+    if not math.isfinite(scale) or scale < 1.0:
+        raise ValueError("char_score_retry_scale 必须是不小于 1.0 的数字")
+    return scale
+
+
+def _normalize_char_score_retry_model(value: str | None) -> str:
+    model = str(value or DEFAULT_CHAR_SCORE_RETRY_MODEL).strip().lower()
+    if not model:
+        model = DEFAULT_CHAR_SCORE_RETRY_MODEL
+    model = CHAR_SCORE_RETRY_LEGACY_MODEL_ALIASES.get(model, model)
+    if model not in CHAR_SCORE_RETRY_MODELS:
+        raise ValueError(
+            f"不支持的 char_score_retry_model: `{value}`。当前支持: "
+            f"{' / '.join(sorted(CHAR_SCORE_RETRY_MODELS))}"
+        )
+    return model
+
+
+def _parse_char_score_retry_chars(value: str | None) -> set[str]:
+    text = str(value or "").strip()
+    if not text:
+        return set()
+    retry_chars: set[str] = set()
+    for raw_item in text.split(","):
+        item = raw_item.strip()
+        if item:
+            retry_chars.add(item)
+    return retry_chars
+
+
+def _format_char_score_retry_chars(retry_chars: set[str]) -> str:
+    if not retry_chars:
+        return ""
+    return ",".join(sorted(retry_chars))
+
+
+def _matches_char_score_retry_chars(char_value: str, retry_chars: set[str]) -> bool:
+    if not retry_chars:
+        return True
+    if char_value in retry_chars:
+        return True
+    return any(char in retry_chars for char in char_value)
+
+
 def _wrap_model_init_error(
     exc: Exception,
     normalized_backend: str,
@@ -438,6 +545,12 @@ def _replace_content_with_vlm_and_atom(
     text_score_threshold: float,
     table_score_threshold: float,
     equation_score_threshold: float,
+    char_score_threshold: float,
+    char_score_retry_scale: float,
+    char_score_retry_model: str,
+    char_score_retry_chars: str | None,
+    char_score_retry_char_set: set[str],
+    char_score_retry_dump_enable: bool,
     enable_fallback: bool,
     fallback_backend: str,
     fallback_runner: OpenAIFallbackRunner | None,
@@ -506,6 +619,17 @@ def _replace_content_with_vlm_and_atom(
                 "page_fallback_elapsed_ms": 0.0,
                 "page_fallback_avg_elapsed_ms": 0.0,
                 "page_fallback_max_elapsed_ms": 0.0,
+                "char_score_threshold": float(char_score_threshold),
+                "char_score_retry_scale": float(char_score_retry_scale),
+                "char_score_retry_model": char_score_retry_model,
+                "char_score_retry_chars": _format_char_score_retry_chars(char_score_retry_char_set),
+                "char_score_retry_candidates": 0,
+                "char_score_retry_used": 0,
+                "char_score_retry_success": 0,
+                "char_score_retry_failed": 0,
+                "char_score_retry_elapsed_ms": 0.0,
+                "char_score_retry_dump_enable": bool(char_score_retry_dump_enable),
+                "char_score_retry_debug_dump_dir": str(CHAR_SCORE_RETRY_DEBUG_DUMP_DIR),
                 "crop_dump_dir": crop_dump_dir,
                 "save_block_crops": save_block_crops,
                 "target_block_types": [],
@@ -599,6 +723,17 @@ def _replace_content_with_vlm_and_atom(
                 "page_fallback_elapsed_ms": 0.0,
                 "page_fallback_avg_elapsed_ms": 0.0,
                 "page_fallback_max_elapsed_ms": 0.0,
+                "char_score_threshold": float(char_score_threshold),
+                "char_score_retry_scale": float(char_score_retry_scale),
+                "char_score_retry_model": char_score_retry_model,
+                "char_score_retry_chars": _format_char_score_retry_chars(char_score_retry_char_set),
+                "char_score_retry_candidates": 0,
+                "char_score_retry_used": 0,
+                "char_score_retry_success": 0,
+                "char_score_retry_failed": 0,
+                "char_score_retry_elapsed_ms": 0.0,
+                "char_score_retry_dump_enable": bool(char_score_retry_dump_enable),
+                "char_score_retry_debug_dump_dir": str(CHAR_SCORE_RETRY_DEBUG_DUMP_DIR),
                 "crop_dump_dir": crop_dump_dir,
                 "save_block_crops": save_block_crops,
                 "target_block_types": [],
@@ -684,6 +819,21 @@ def _replace_content_with_vlm_and_atom(
         "custom vlm layout parallel infer finished: total={}, elapsed_ms={:.2f}",
         len(targets),
         parallel_infer_elapsed_ms,
+    )
+
+    char_score_retry_infos, char_score_retry_stats = _retry_low_char_score_text_blocks(
+        targets=targets,
+        vlm_contents=vlm_contents,
+        vlm_images=vlm_images,
+        predictor=predictor,
+        atom_infos=atom_infos,
+        lang=lang,
+        char_score_threshold=char_score_threshold,
+        char_score_retry_scale=char_score_retry_scale,
+        char_score_retry_model=char_score_retry_model,
+        char_score_retry_char_set=char_score_retry_char_set,
+        char_score_retry_dump_enable=char_score_retry_dump_enable,
+        fallback_runner=fallback_runner,
     )
 
     stats_by_type: dict[str, dict[str, int]] = {}
@@ -963,6 +1113,7 @@ def _replace_content_with_vlm_and_atom(
 
         _set_block_content(target.block_ref, final_content, target.vlm_type)
         final_map[target.key] = (final_content, target.vlm_type)
+        char_score_retry_info = char_score_retry_infos.get(index, {})
         if debug:
             debug_blocks.append(
                 {
@@ -987,6 +1138,35 @@ def _replace_content_with_vlm_and_atom(
                     "score_threshold": threshold,
                     "low_score": low_score,
                     "source": source,
+                    "char_score_retry_triggered": bool(char_score_retry_info.get("triggered", False)),
+                    "char_score_min": char_score_retry_info.get("min_char_score"),
+                    "char_score_low_count": int(char_score_retry_info.get("low_char_count", 0) or 0),
+                    "char_score_low_chars": char_score_retry_info.get("low_chars", []),
+                    "char_score_ignored_low_count": int(char_score_retry_info.get("ignored_low_char_count", 0) or 0),
+                    "char_score_ignored_low_chars": char_score_retry_info.get("ignored_low_chars", []),
+                    "char_score_skipped_by_retry_chars_count": int(char_score_retry_info.get("skipped_by_retry_chars_count", 0) or 0),
+                    "char_score_skipped_by_retry_chars": char_score_retry_info.get("skipped_by_retry_chars", []),
+                    "char_score_retry_model": char_score_retry_info.get("retry_model"),
+                    "char_score_retry_scale": char_score_retry_info.get("retry_scale"),
+                    "char_score_retry_chars": char_score_retry_info.get("retry_chars"),
+                    "char_score_retry_success": bool(char_score_retry_info.get("success", False)),
+                    "char_score_retry_elapsed_ms": char_score_retry_info.get("elapsed_ms"),
+                    "char_score_retry_error": char_score_retry_info.get("error"),
+                    "char_score_retry_image_path": char_score_retry_info.get("retry_image_path"),
+                    "char_score_retry_image_transform": char_score_retry_info.get("retry_image_transform"),
+                    "char_score_retry_image_input_size": char_score_retry_info.get("retry_image_input_size"),
+                    "char_score_retry_image_crop_bbox": char_score_retry_info.get("retry_image_crop_bbox"),
+                    "char_score_retry_image_crop_size": char_score_retry_info.get("retry_image_crop_size"),
+                    "char_score_retry_image_size": char_score_retry_info.get("retry_image_size"),
+                    "char_score_retry_groups": char_score_retry_info.get("retry_groups", []),
+                    "char_score_retry_image_paths": char_score_retry_info.get("retry_image_paths", []),
+                    "char_score_retry_native_atom_score": char_score_retry_info.get("native_atom_score"),
+                    "vlm_content_before_char_retry_preview": _preview(
+                        char_score_retry_info.get("vlm_content_before"),
+                    ),
+                    "char_score_retry_content_preview": _preview(
+                        char_score_retry_info.get("retry_content"),
+                    ),
                     "crop_path": crop_path_map.get(target.key, {}).get("final"),
                     "crop_raw_path": crop_path_map.get(target.key, {}).get("raw"),
                     "crop_final_path": crop_path_map.get(target.key, {}).get("final"),
@@ -999,6 +1179,7 @@ def _replace_content_with_vlm_and_atom(
                     "padded_for_ratio": padded_for_ratio,
                     "upscaled_for_min_edge": upscaled_for_min_edge,
                     "atom_raw_scores": atom_info.get("raw_scores", []),
+                    "atom_chars": atom_info.get("char_scores", []),
                     "atom_raw_texts_preview": [_preview(item, max_len=80) for item in atom_info.get("raw_texts", [])],
                     "agreement_score": agreement_info["agreement_score"],
                     "agreement_penalty": agreement_info["final_penalty"],
@@ -1094,6 +1275,17 @@ def _replace_content_with_vlm_and_atom(
             "page_fallback_elapsed_ms": sum(page_fallback_elapsed_values) if page_fallback_elapsed_values else 0.0,
             "page_fallback_avg_elapsed_ms": (sum(page_fallback_elapsed_values) / len(page_fallback_elapsed_values)) if page_fallback_elapsed_values else 0.0,
             "page_fallback_max_elapsed_ms": max(page_fallback_elapsed_values) if page_fallback_elapsed_values else 0.0,
+            "char_score_threshold": float(char_score_threshold),
+            "char_score_retry_scale": float(char_score_retry_scale),
+            "char_score_retry_model": char_score_retry_model,
+            "char_score_retry_chars": _format_char_score_retry_chars(char_score_retry_char_set),
+            "char_score_retry_candidates": int(char_score_retry_stats.get("candidates", 0)),
+            "char_score_retry_used": int(char_score_retry_stats.get("success", 0)),
+            "char_score_retry_success": int(char_score_retry_stats.get("success", 0)),
+            "char_score_retry_failed": int(char_score_retry_stats.get("failed", 0)),
+            "char_score_retry_elapsed_ms": float(char_score_retry_stats.get("elapsed_ms", 0.0)),
+            "char_score_retry_dump_enable": bool(char_score_retry_dump_enable),
+            "char_score_retry_debug_dump_dir": str(CHAR_SCORE_RETRY_DEBUG_DUMP_DIR),
             "collect_targets_elapsed_ms": collect_elapsed_ms,
             "prepare_block_images_elapsed_ms": prepare_elapsed_ms,
             "crop_dump_elapsed_ms": crop_dump_elapsed_ms,
@@ -1353,10 +1545,34 @@ def _run_atom_scores(
     return results
 
 
+_RETURN_CHAR_INFO_UNSUPPORTED_LOGGED = False
+
+
+def _ocr_text_det_rec_with_optional_char_info(ocr_model, np_image: np.ndarray) -> Any:
+    global _RETURN_CHAR_INFO_UNSUPPORTED_LOGGED
+    try:
+        return ocr_model.ocr(
+            np_image,
+            det=True,
+            rec=True,
+            return_char_info=True,
+        )[0]
+    except TypeError as exc:
+        if "return_char_info" not in str(exc):
+            raise
+        if not _RETURN_CHAR_INFO_UNSUPPORTED_LOGGED:
+            logger.warning(
+                "current OCR atom model does not support return_char_info, "
+                "fallback to legacy text score output without char_scores"
+            )
+            _RETURN_CHAR_INFO_UNSUPPORTED_LOGGED = True
+        return ocr_model.ocr(np_image, det=True, rec=True)[0]
+
+
 def _infer_text_score(ocr_model, image: Image.Image) -> tuple[float, str]:
     np_image = _pil_to_np_rgb(image)
     try:
-        det_rec_res = ocr_model.ocr(np_image, det=True, rec=True)[0]
+        det_rec_res = _ocr_text_det_rec_with_optional_char_info(ocr_model, np_image)
     except Exception as exc:
         logger.warning("text atom infer failed: {}", exc)
         return 0.0, ""
@@ -1365,8 +1581,8 @@ def _infer_text_score(ocr_model, image: Image.Image) -> tuple[float, str]:
     pairs = _extract_det_rec_text_score_pairs(det_rec_res)
     if not pairs:
         return 0.0, ""
-    texts = [text for text, _score in pairs if text]
-    scores = [score for _text, score in pairs if score is not None]
+    texts = [text for text, _score, _char_info in pairs if text]
+    scores = [score for _text, score, _char_info in pairs if score is not None]
     if not scores:
         return 0.0, ""
     return sum(scores) / len(scores), "\n".join(texts).strip()
@@ -1379,22 +1595,29 @@ def _infer_text_scores_batch(ocr_model, images: list[Image.Image]) -> list[dict[
     for image in images:
         np_image = _pil_to_np_rgb(image)
         try:
-            det_rec_res = ocr_model.ocr(np_image, det=True, rec=True)[0]
+            det_rec_res = _ocr_text_det_rec_with_optional_char_info(ocr_model, np_image)
         except Exception as exc:
             logger.warning("text atom batch infer failed, fallback to empty: {}", exc)
-            results.append({"score": 0.0, "content": "", "raw_scores": [], "raw_texts": []})
+            results.append({"score": 0.0, "content": "", "raw_scores": [], "raw_texts": [], "char_scores": []})
             continue
 
         if not det_rec_res:
-            results.append({"score": 0.0, "content": "", "raw_scores": [], "raw_texts": []})
+            results.append({"score": 0.0, "content": "", "raw_scores": [], "raw_texts": [], "char_scores": []})
             continue
         pairs = _extract_det_rec_text_score_pairs(det_rec_res)
-        texts = [text for text, _score in pairs if text]
+        texts = [text for text, _score, _char_info in pairs if text]
         raw_texts = list(texts)
-        raw_scores = [score for _text, score in pairs if score is not None]
+        raw_scores = [score for _text, score, _char_info in pairs if score is not None]
+        char_scores = [char_info for _text, _score, char_info in pairs if char_info]
         scores = list(raw_scores)
         if not scores:
-            results.append({"score": 0.0, "content": "", "raw_scores": raw_scores, "raw_texts": raw_texts})
+            results.append({
+                "score": 0.0,
+                "content": "",
+                "raw_scores": raw_scores,
+                "raw_texts": raw_texts,
+                "char_scores": char_scores,
+            })
         else:
             results.append(
                 {
@@ -1402,24 +1625,79 @@ def _infer_text_scores_batch(ocr_model, images: list[Image.Image]) -> list[dict[
                     "content": "\n".join(texts).strip(),
                     "raw_scores": raw_scores,
                     "raw_texts": raw_texts,
+                    "char_scores": char_scores,
                 }
             )
     return results
 
 
-def _extract_det_rec_text_score_pairs(det_rec_res: Any) -> list[tuple[str, float | None]]:
-    pairs: list[tuple[str, float | None]] = []
+def _extract_det_rec_text_score_pairs(det_rec_res: Any) -> list[tuple[str, float | None, dict[str, Any] | None]]:
+    pairs: list[tuple[str, float | None, dict[str, Any] | None]] = []
     if not isinstance(det_rec_res, list):
         return pairs
     for item in det_rec_res:
         if not isinstance(item, (list, tuple)) or len(item) < 2:
             continue
+        dt_box = item[0]
         rec_result = item[1]
-        text, score = _record_to_text_score(rec_result)
+        text, score, char_info = _record_to_text_score_char_info(rec_result)
         if text is None:
             continue
-        pairs.append((text, score))
+        pairs.append((text, score, _normalize_atom_char_scores(text, score, char_info, dt_box)))
     return pairs
+
+
+def _record_to_text_score_char_info(record: Any) -> tuple[str | None, float | None, Any]:
+    if record is None:
+        return None, None, None
+    if isinstance(record, dict):
+        text = record.get("text") or record.get("content")
+        score = _coerce_float(record.get("score"))
+        char_info = record.get("char_info")
+        return (str(text), score, char_info) if text is not None else (None, None, None)
+    if isinstance(record, (list, tuple)) and len(record) >= 2:
+        text = record[0]
+        score = _coerce_float(record[1])
+        return (str(text), score, None) if text is not None else (None, None, None)
+    return None, None, None
+
+
+def _normalize_atom_char_scores(
+    text: str,
+    score: float | None,
+    char_info: Any,
+    dt_box: Any,
+) -> dict[str, Any] | None:
+    if not isinstance(char_info, dict):
+        return None
+
+    raw_chars = char_info.get("chars") or []
+    chars: list[dict[str, Any]] = []
+    for raw_char in raw_chars:
+        if not isinstance(raw_char, dict):
+            continue
+
+        char_item: dict[str, Any] = {
+            "index": raw_char.get("index"),
+            "char": raw_char.get("char"),
+            "score": _coerce_float(raw_char.get("score")),
+            "timestep": raw_char.get("timestep"),
+        }
+        if raw_char.get("bbox") is not None:
+            char_item["bbox"] = raw_char.get("bbox")
+        if raw_char.get("polygon") is not None:
+            char_item["polygon"] = raw_char.get("polygon")
+        chars.append(char_item)
+
+    return {
+        "text": str(char_info.get("text") or text or ""),
+        "score": _coerce_float(char_info.get("score")) or score,
+        "bbox": dt_box,
+        "chars": chars,
+        "timesteps": char_info.get("timesteps") or [],
+        "total_steps": char_info.get("total_steps"),
+        "effective_col_num": char_info.get("effective_col_num"),
+    }
 
 
 def _infer_table_scores_batch(ocr_model, images: list[Image.Image], table_enable: bool) -> list[dict[str, Any]]:
@@ -1723,6 +2001,1230 @@ def _resize_by_need(
         "padded_for_ratio": padded_for_ratio,
         "upscaled_for_min_edge": upscaled_for_min_edge,
     }
+
+
+def _retry_low_char_score_text_blocks(
+    targets: list[InferTarget],
+    vlm_contents: list[str | None],
+    vlm_images: list[Image.Image],
+    predictor,
+    atom_infos: list[dict[str, Any]],
+    lang: str,
+    char_score_threshold: float,
+    char_score_retry_scale: float,
+    char_score_retry_model: str,
+    char_score_retry_char_set: set[str],
+    char_score_retry_dump_enable: bool,
+    fallback_runner: OpenAIFallbackRunner | None,
+) -> tuple[dict[int, dict[str, Any]], dict[str, Any]]:
+    started_at = time.perf_counter()
+    retry_infos: dict[int, dict[str, Any]] = {}
+    candidate_indices: list[int] = []
+    if char_score_threshold <= 0.0:
+        return retry_infos, {
+            "candidates": 0,
+            "success": 0,
+            "failed": 0,
+            "elapsed_ms": 0.0,
+        }
+
+    for index, (target, atom_info) in enumerate(zip(targets, atom_infos)):
+        if target.vlm_type != "text":
+            continue
+        low_char_info = _extract_low_char_score_info(
+            atom_info=atom_info,
+            threshold=char_score_threshold,
+            retry_chars=char_score_retry_char_set,
+        )
+        if low_char_info is None:
+            continue
+        if not low_char_info.get("triggered", False):
+            retry_infos[index] = {
+                **low_char_info,
+                "retry_model": char_score_retry_model,
+                "retry_scale": float(char_score_retry_scale),
+                "retry_chars": _format_char_score_retry_chars(char_score_retry_char_set),
+                "success": False,
+                "retry_content": "",
+                "elapsed_ms": None,
+                "error": "low_chars_not_matched_retry_chars",
+                "vlm_content_before": str(vlm_contents[index] or ""),
+            }
+            continue
+        retry_infos[index] = {
+            **low_char_info,
+            "retry_model": char_score_retry_model,
+            "retry_scale": float(char_score_retry_scale),
+            "retry_chars": _format_char_score_retry_chars(char_score_retry_char_set),
+            "success": False,
+            "retry_content": "",
+            "elapsed_ms": None,
+            "error": None,
+            "vlm_content_before": str(vlm_contents[index] or ""),
+        }
+        candidate_indices.append(index)
+
+    if not candidate_indices:
+        return retry_infos, {
+            "candidates": 0,
+            "success": 0,
+            "failed": 0,
+            "elapsed_ms": (time.perf_counter() - started_at) * 1000.0,
+        }
+
+    success_count = 0
+    try:
+        infer_started_at = time.perf_counter()
+        if char_score_retry_model == DEFAULT_CHAR_SCORE_RETRY_MODEL:
+            retry_items = _build_line_char_score_retry_items(
+                targets=targets,
+                candidate_indices=candidate_indices,
+                images=vlm_images,
+                atom_infos=atom_infos,
+                retry_infos=retry_infos,
+                scale=char_score_retry_scale,
+                dump_enable=char_score_retry_dump_enable,
+            )
+            if not retry_items:
+                for target_index in candidate_indices:
+                    retry_infos[target_index]["error"] = "no_inner_vlm_line_retry_item"
+                infer_elapsed_ms = (time.perf_counter() - infer_started_at) * 1000.0
+            else:
+                retry_contents = predictor.batch_content_extract(
+                    images=[item["image"] for item in retry_items],
+                    types=[targets[int(item["target_index"])].vlm_type for item in retry_items],
+                )
+                infer_elapsed_ms = (time.perf_counter() - infer_started_at) * 1000.0
+                success_count += _merge_line_retry_contents_into_blocks(
+                    retry_items=retry_items,
+                    retry_contents=retry_contents,
+                    retry_infos=retry_infos,
+                    vlm_contents=vlm_contents,
+                    atom_infos=atom_infos,
+                    avg_elapsed_ms=infer_elapsed_ms / max(1, len(retry_items)),
+                    empty_result_error="empty_inner_vlm_result",
+                )
+        elif char_score_retry_model == CHAR_SCORE_RETRY_NATIVE_MODEL:
+            native_retry_items = _build_line_char_score_retry_items(
+                targets=targets,
+                candidate_indices=candidate_indices,
+                images=vlm_images,
+                atom_infos=atom_infos,
+                retry_infos=retry_infos,
+                scale=char_score_retry_scale,
+                dump_enable=char_score_retry_dump_enable,
+            )
+            if not native_retry_items:
+                for target_index in candidate_indices:
+                    retry_infos[target_index]["error"] = "no_native_line_retry_item"
+                infer_elapsed_ms = (time.perf_counter() - infer_started_at) * 1000.0
+            else:
+                ocr_model = AtomModelSingleton().get_atom_model(
+                    atom_model_name=AtomicModel.OCR,
+                    det_db_box_thresh=0.3,
+                    lang=lang,
+                )
+                retry_outputs = _infer_text_scores_batch(
+                    ocr_model,
+                    [item["image"] for item in native_retry_items],
+                )
+                infer_elapsed_ms = (time.perf_counter() - infer_started_at) * 1000.0
+                avg_elapsed_ms = infer_elapsed_ms / max(1, len(native_retry_items))
+                accepted_by_target: dict[int, int] = {}
+                for pos, retry_item in enumerate(native_retry_items):
+                    retry_output = retry_outputs[pos] if pos < len(retry_outputs) else {}
+                    target_index = int(retry_item["target_index"])
+                    group_index = int(retry_item["group_index"])
+                    retry_info = retry_infos[target_index]
+                    retry_info["elapsed_ms"] = avg_elapsed_ms
+                    content = str(retry_output.get("content", "") if isinstance(retry_output, dict) else "").strip()
+                    group_retry_info = retry_item["retry_info"]
+                    group_retry_info["elapsed_ms"] = avg_elapsed_ms
+                    group_retry_info["retry_content"] = content
+                    if not content or not isinstance(retry_output, dict):
+                        group_retry_info["error"] = "empty_native_atom_result"
+                        continue
+
+                    original_group = retry_item["group"]
+                    accept_info = _evaluate_native_char_score_retry_output(
+                        original_group=original_group,
+                        retry_output=retry_output,
+                        low_chars=retry_item["low_chars"],
+                    )
+                    group_retry_info.update(accept_info)
+                    if not accept_info.get("accepted"):
+                        group_retry_info["error"] = accept_info.get("reason") or "native_line_retry_rejected"
+                        continue
+
+                    updated_group = _build_native_retry_char_score_group(
+                        original_group=original_group,
+                        retry_output=retry_output,
+                    )
+                    if _replace_atom_char_score_group(atom_infos[target_index], group_index, updated_group):
+                        accepted_by_target[target_index] = accepted_by_target.get(target_index, 0) + 1
+                        group_retry_info["success"] = True
+                        group_retry_info["native_atom_score"] = _coerce_float(retry_output.get("score"))
+                    else:
+                        group_retry_info["error"] = "native_line_group_replace_failed"
+
+                for target_index, accepted_count in accepted_by_target.items():
+                    _rebuild_text_atom_info_from_char_scores(atom_infos[target_index])
+                    retry_info = retry_infos[target_index]
+                    updated_content = str(atom_infos[target_index].get("content", "") or "").strip()
+                    if updated_content:
+                        vlm_contents[target_index] = updated_content
+                        retry_info["retry_content"] = updated_content
+                    retry_info["success"] = accepted_count > 0
+                    retry_info["accepted_retry_group_count"] = accepted_count
+                    success_count += 1
+                for target_index in candidate_indices:
+                    retry_info = retry_infos[target_index]
+                    if not retry_info.get("success") and not retry_info.get("error"):
+                        retry_info["error"] = "native_line_retry_not_accepted"
+        else:
+            retry_items = _build_line_char_score_retry_items(
+                targets=targets,
+                candidate_indices=candidate_indices,
+                images=vlm_images,
+                atom_infos=atom_infos,
+                retry_infos=retry_infos,
+                scale=char_score_retry_scale,
+                dump_enable=char_score_retry_dump_enable,
+            )
+            if not retry_items:
+                for target_index in candidate_indices:
+                    retry_infos[target_index]["error"] = "no_fallback_line_retry_item"
+                infer_elapsed_ms = (time.perf_counter() - infer_started_at) * 1000.0
+            elif fallback_runner is None:
+                for target_index in candidate_indices:
+                    retry_infos[target_index]["error"] = "fallback_runner_unavailable"
+                infer_elapsed_ms = (time.perf_counter() - infer_started_at) * 1000.0
+            else:
+                retry_results = fallback_runner.batch_extract(
+                    images=[item["image"] for item in retry_items],
+                    block_types=[targets[int(item["target_index"])].block_type for item in retry_items],
+                    lang=lang,
+                    custom_prompt=OCR_PROMPT,
+                )
+                infer_elapsed_ms = (time.perf_counter() - infer_started_at) * 1000.0
+                avg_elapsed_ms = infer_elapsed_ms / max(1, len(retry_items))
+                retry_contents: list[str | None] = []
+                for pos, retry_result in enumerate(retry_results):
+                    retry_contents.append((retry_result.text or "").strip() if retry_result is not None else "")
+                    if pos < len(retry_items) and retry_result is not None and retry_result.elapsed_ms is not None:
+                        retry_items[pos]["retry_info"]["elapsed_ms"] = float(retry_result.elapsed_ms)
+                success_count += _merge_line_retry_contents_into_blocks(
+                    retry_items=retry_items,
+                    retry_contents=retry_contents,
+                    retry_infos=retry_infos,
+                    vlm_contents=vlm_contents,
+                    atom_infos=atom_infos,
+                    avg_elapsed_ms=avg_elapsed_ms,
+                    empty_result_error="empty_fallback_model_result",
+                )
+    except Exception as exc:  # noqa: BLE001
+        infer_elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+        logger.warning(
+            "custom vlm layout char score retry failed: model={}, total={}, error={}",
+            char_score_retry_model,
+            len(candidate_indices),
+            exc,
+        )
+        for target_index in candidate_indices:
+            retry_infos[target_index]["error"] = str(exc)
+
+    total_elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+    failed_count = len(candidate_indices) - success_count
+    if not char_score_retry_dump_enable:
+        for retry_info in retry_infos.values():
+            retry_info["retry_image_path"] = None
+    logger.info(
+        "custom vlm layout char score retry finished: model={}, candidates={}, success={}, failed={}, infer_elapsed_ms={:.2f}, total_elapsed_ms={:.2f}",
+        char_score_retry_model,
+        len(candidate_indices),
+        success_count,
+        failed_count,
+        infer_elapsed_ms,
+        total_elapsed_ms,
+    )
+    return retry_infos, {
+        "candidates": len(candidate_indices),
+        "success": success_count,
+        "failed": failed_count,
+        "elapsed_ms": total_elapsed_ms,
+    }
+
+
+def _extract_low_char_score_info(
+    atom_info: dict[str, Any],
+    threshold: float,
+    retry_chars: set[str],
+) -> dict[str, Any] | None:
+    char_score_groups = atom_info.get("char_scores") or []
+    if not isinstance(char_score_groups, list):
+        return None
+
+    min_char_score: float | None = None
+    low_char_count = 0
+    retry_low_chars: list[dict[str, Any]] = []
+    low_chars: list[dict[str, Any]] = []
+    ignored_low_char_count = 0
+    ignored_low_chars: list[dict[str, Any]] = []
+    skipped_by_retry_chars_count = 0
+    skipped_by_retry_chars: list[dict[str, Any]] = []
+    for group_index, char_score_group in enumerate(char_score_groups):
+        if not isinstance(char_score_group, dict):
+            continue
+        text = str(char_score_group.get("text") or "")
+        raw_chars = char_score_group.get("chars") or []
+        if not isinstance(raw_chars, list):
+            continue
+        for raw_char in raw_chars:
+            if not isinstance(raw_char, dict):
+                continue
+            score = _coerce_float(raw_char.get("score"))
+            if score is None or not math.isfinite(score):
+                continue
+            min_char_score = score if min_char_score is None else min(min_char_score, score)
+            if score >= threshold:
+                continue
+            char_value = str(raw_char.get("char") or "")
+            low_char_item = {
+                "group_index": group_index,
+                "text": text,
+                "index": raw_char.get("index"),
+                "char": raw_char.get("char"),
+                "score": score,
+                "timestep": raw_char.get("timestep"),
+            }
+            if _should_ignore_low_char_score(char_value):
+                ignored_low_char_count += 1
+                if len(ignored_low_chars) < MAX_LOW_CHAR_DEBUG_ITEMS:
+                    ignored_low_chars.append(low_char_item)
+                continue
+            if not _matches_char_score_retry_chars(char_value, retry_chars):
+                skipped_by_retry_chars_count += 1
+                if len(skipped_by_retry_chars) < MAX_LOW_CHAR_DEBUG_ITEMS:
+                    skipped_by_retry_chars.append(low_char_item)
+                continue
+            low_char_count += 1
+            retry_low_chars.append(low_char_item)
+            if len(low_chars) < MAX_LOW_CHAR_DEBUG_ITEMS:
+                low_chars.append(low_char_item)
+
+    if min_char_score is None or low_char_count <= 0:
+        if ignored_low_char_count <= 0 and skipped_by_retry_chars_count <= 0:
+            return None
+        return {
+            "triggered": False,
+            "min_char_score": min_char_score,
+            "low_char_count": 0,
+            "_retry_low_chars": [],
+            "low_chars": [],
+            "ignored_low_char_count": ignored_low_char_count,
+            "ignored_low_chars": ignored_low_chars,
+            "skipped_by_retry_chars_count": skipped_by_retry_chars_count,
+            "skipped_by_retry_chars": skipped_by_retry_chars,
+        }
+    return {
+        "triggered": True,
+        "min_char_score": min_char_score,
+        "low_char_count": low_char_count,
+        "_retry_low_chars": retry_low_chars,
+        "low_chars": low_chars,
+        "ignored_low_char_count": ignored_low_char_count,
+        "ignored_low_chars": ignored_low_chars,
+        "skipped_by_retry_chars_count": skipped_by_retry_chars_count,
+        "skipped_by_retry_chars": skipped_by_retry_chars,
+    }
+
+
+def _should_ignore_low_char_score(char_value: str) -> bool:
+    if not char_value:
+        return True
+    for char in char_value:
+        if char.isspace():
+            continue
+        if unicodedata.category(char).startswith(("P", "S", "Z")):
+            continue
+        if char in IGNORED_LOW_CHAR_SCORE_CHARS:
+            continue
+        return False
+    return True
+
+
+def _build_line_char_score_retry_items(
+    targets: list[InferTarget],
+    candidate_indices: list[int],
+    images: list[Image.Image],
+    atom_infos: list[dict[str, Any]],
+    retry_infos: dict[int, dict[str, Any]],
+    scale: float,
+    dump_enable: bool,
+) -> list[dict[str, Any]]:
+    retry_items: list[dict[str, Any]] = []
+    for target_index in candidate_indices:
+        if target_index >= len(images) or target_index >= len(atom_infos):
+            continue
+        retry_info = retry_infos[target_index]
+        group_items = _collect_low_char_score_group_items(
+            atom_info=atom_infos[target_index],
+            low_chars=retry_info.get("_retry_low_chars") or retry_info.get("low_chars", []),
+        )
+        retry_groups: list[dict[str, Any]] = []
+        retry_info["retry_groups"] = retry_groups
+        retry_info["retry_group_count"] = len(group_items)
+        retry_info["retry_image_transform"] = "crop_low_char_text_line_then_scale"
+
+        for group_item in group_items:
+            group_index = int(group_item["group_index"])
+            retry_image, retry_image_meta = _build_char_score_retry_image_for_group(
+                image=images[target_index],
+                atom_info=atom_infos[target_index],
+                group_index=group_index,
+                scale=scale,
+            )
+            if retry_image is None:
+                retry_groups.append({
+                    "group_index": group_index,
+                    "success": False,
+                    "error": "invalid_native_line_bbox",
+                })
+                continue
+
+            group_retry_info = {
+                "group_index": group_index,
+                "source_text": group_item.get("text", ""),
+                "low_chars": group_item.get("low_chars", []),
+                "success": False,
+                "retry_content": "",
+                "elapsed_ms": None,
+                "error": None,
+                **retry_image_meta,
+            }
+            retry_groups.append(group_retry_info)
+            retry_items.append({
+                "target_index": target_index,
+                "group_index": group_index,
+                "group": group_item["group"],
+                "low_chars": group_item.get("low_chars", []),
+                "image": retry_image,
+                "retry_info": group_retry_info,
+            })
+
+        retry_info["retry_image_count"] = len([item for item in retry_groups if not item.get("error")])
+
+    if dump_enable:
+        _dump_native_char_score_retry_images(
+            targets=targets,
+            retry_items=retry_items,
+            retry_scale=scale,
+        )
+        for target_index in candidate_indices:
+            retry_info = retry_infos[target_index]
+            retry_image_paths = [
+                group_info.get("retry_image_path")
+                for group_info in retry_info.get("retry_groups", [])
+                if isinstance(group_info, dict) and group_info.get("retry_image_path")
+            ]
+            retry_info["retry_image_paths"] = retry_image_paths
+            retry_info["retry_image_path"] = retry_image_paths[0] if retry_image_paths else None
+
+    return retry_items
+
+
+def _merge_line_retry_contents_into_blocks(
+    retry_items: list[dict[str, Any]],
+    retry_contents: list[Any],
+    retry_infos: dict[int, dict[str, Any]],
+    vlm_contents: list[str | None],
+    atom_infos: list[dict[str, Any]],
+    avg_elapsed_ms: float,
+    empty_result_error: str,
+) -> int:
+    accepted_by_target: dict[int, int] = {}
+    for pos, retry_item in enumerate(retry_items):
+        target_index = int(retry_item["target_index"])
+        retry_info = retry_infos[target_index]
+        group_retry_info = retry_item["retry_info"]
+        if group_retry_info.get("elapsed_ms") is None:
+            group_retry_info["elapsed_ms"] = avg_elapsed_ms
+        retry_info["elapsed_ms"] = group_retry_info["elapsed_ms"]
+
+        retry_content = retry_contents[pos] if pos < len(retry_contents) else None
+        line_content = str(retry_content or "").strip()
+        group_retry_info["retry_content"] = line_content
+        if not line_content:
+            group_retry_info["error"] = empty_result_error
+            continue
+
+        merge_info = _merge_retry_line_content_into_block(
+            block_content=str(vlm_contents[target_index] or ""),
+            source_line_text=str(retry_item["group"].get("text") or ""),
+            retry_line_text=line_content,
+            atom_info=atom_infos[target_index],
+        )
+        group_retry_info.update({
+            key: value
+            for key, value in merge_info.items()
+            if key != "merged_content"
+        })
+        if not merge_info.get("accepted"):
+            group_retry_info["error"] = merge_info.get("reason") or "line_retry_merge_rejected"
+            continue
+
+        vlm_contents[target_index] = str(merge_info.get("merged_content") or "")
+        group_retry_info["success"] = True
+        accepted_by_target[target_index] = accepted_by_target.get(target_index, 0) + 1
+
+    for target_index, accepted_count in accepted_by_target.items():
+        retry_info = retry_infos[target_index]
+        retry_info["success"] = accepted_count > 0
+        retry_info["accepted_retry_group_count"] = accepted_count
+        retry_info["retry_content"] = str(vlm_contents[target_index] or "")
+
+    for target_index, retry_info in retry_infos.items():
+        if retry_info.get("success"):
+            continue
+        if retry_info.get("error"):
+            continue
+        retry_info["error"] = "line_retry_merge_not_accepted"
+
+    return len(accepted_by_target)
+
+
+def _merge_retry_line_content_into_block(
+    block_content: str,
+    source_line_text: str,
+    retry_line_text: str,
+    atom_info: dict[str, Any],
+) -> dict[str, Any]:
+    retry_line = retry_line_text.strip()
+    source_line = source_line_text.strip()
+    if not retry_line:
+        return {"accepted": False, "reason": "empty_line_retry_result"}
+    if _is_low_information_text(retry_line):
+        return {
+            "accepted": False,
+            "reason": "low_information_line_retry_result",
+            "source_line": source_line,
+            "retry_line": retry_line,
+        }
+    if not source_line:
+        return {"accepted": False, "reason": "empty_source_line_anchor", "retry_line": retry_line}
+
+    current_block = str(block_content or "")
+    if not current_block.strip():
+        char_score_groups = atom_info.get("char_scores") or []
+        valid_group_count = len([group for group in char_score_groups if isinstance(group, dict)])
+        if valid_group_count <= 1:
+            return {
+                "accepted": True,
+                "reason": "empty_block_single_line_retry",
+                "merge_strategy": "replace_empty_block",
+                "source_line": source_line,
+                "retry_line": retry_line,
+                "merged_content": retry_line,
+            }
+        return {
+            "accepted": False,
+            "reason": "empty_block_multi_line_reject",
+            "source_line": source_line,
+            "retry_line": retry_line,
+        }
+
+    exact_ranges = _find_all_occurrences(current_block, source_line)
+    if len(exact_ranges) == 1:
+        start, end = exact_ranges[0]
+        return {
+            "accepted": True,
+            "reason": "exact_line_anchor_replaced",
+            "merge_strategy": "exact",
+            "source_line": source_line,
+            "retry_line": retry_line,
+            "matched_text": current_block[start:end],
+            "match_range": [start, end],
+            "merged_content": current_block[:start] + retry_line + current_block[end:],
+        }
+    if len(exact_ranges) > 1:
+        return {
+            "accepted": False,
+            "reason": "ambiguous_exact_line_anchor",
+            "source_line": source_line,
+            "retry_line": retry_line,
+            "match_count": len(exact_ranges),
+        }
+
+    approx_match = _find_best_normalized_line_window(
+        block_content=current_block,
+        source_line_text=source_line,
+    )
+    if approx_match is None:
+        return {
+            "accepted": False,
+            "reason": "line_anchor_not_found",
+            "source_line": source_line,
+            "retry_line": retry_line,
+        }
+
+    start, end = approx_match["range"]
+    matched_text = current_block[start:end]
+    return {
+        "accepted": True,
+        "reason": "approx_line_anchor_replaced",
+        "merge_strategy": "approx",
+        "source_line": source_line,
+        "retry_line": retry_line,
+        "matched_text": matched_text,
+        "match_range": [start, end],
+        "match_score": approx_match["score"],
+        "match_second_score": approx_match["second_score"],
+        "merged_content": current_block[:start] + retry_line + current_block[end:],
+    }
+
+
+def _find_all_occurrences(text: str, needle: str) -> list[tuple[int, int]]:
+    if not text or not needle:
+        return []
+    ranges: list[tuple[int, int]] = []
+    start = 0
+    while True:
+        index = text.find(needle, start)
+        if index < 0:
+            break
+        ranges.append((index, index + len(needle)))
+        start = index + max(1, len(needle))
+    return ranges
+
+
+def _find_best_normalized_line_window(
+    block_content: str,
+    source_line_text: str,
+) -> dict[str, Any] | None:
+    source_norm = _normalize_compare_text(source_line_text)
+    block_norm, index_map = _normalize_text_with_index_map(block_content)
+    if not source_norm or not block_norm or not index_map:
+        return None
+
+    source_len = len(source_norm)
+    min_len = max(1, int(math.floor(source_len * 0.65)))
+    max_len = min(len(block_norm), max(min_len, int(math.ceil(source_len * 1.45))))
+
+    best: dict[str, Any] | None = None
+    second_score = 0.0
+    distinct_start_gap = max(2, int(source_len * 0.5))
+    for start in range(0, len(block_norm)):
+        max_window_len = min(max_len, len(block_norm) - start)
+        if max_window_len < min_len:
+            break
+        for window_len in range(min_len, max_window_len + 1):
+            candidate = block_norm[start:start + window_len]
+            score = SequenceMatcher(None, source_norm, candidate).ratio()
+            if best is None or score > best["score"]:
+                if best is not None and abs(start - int(best["norm_start"])) >= distinct_start_gap:
+                    second_score = max(second_score, float(best["score"]))
+                best = {
+                    "norm_start": start,
+                    "norm_end": start + window_len,
+                    "score": score,
+                }
+            elif best is not None and abs(start - int(best["norm_start"])) >= distinct_start_gap and score > second_score:
+                second_score = score
+
+    if best is None:
+        return None
+    if float(best["score"]) < LINE_RETRY_MIN_MATCH_SCORE:
+        return None
+    if second_score > 0.0 and float(best["score"]) - second_score < LINE_RETRY_MIN_MATCH_GAP:
+        return None
+
+    norm_start = int(best["norm_start"])
+    norm_end = int(best["norm_end"])
+    start = index_map[norm_start]
+    end = index_map[norm_end - 1] + 1
+    if end <= start:
+        return None
+    return {
+        "range": (start, end),
+        "score": float(best["score"]),
+        "second_score": float(second_score),
+    }
+
+
+def _normalize_text_with_index_map(text: str) -> tuple[str, list[int]]:
+    normalized_chars: list[str] = []
+    index_map: list[int] = []
+    in_tag = False
+    for index, char in enumerate(str(text or "")):
+        if char == "<":
+            in_tag = True
+            continue
+        if in_tag:
+            if char == ">":
+                in_tag = False
+            continue
+        if char.isspace():
+            continue
+        normalized = unicodedata.normalize("NFKC", char).lower()
+        for normalized_char in normalized:
+            if normalized_char.isspace():
+                continue
+            if re.match(r"[，,。；;：:、!！?？'\"“”‘’`~·\(\)\[\]\{\}<>\|\\/]", normalized_char):
+                continue
+            normalized_chars.append(normalized_char)
+            index_map.append(index)
+    return "".join(normalized_chars), index_map
+
+
+def _collect_low_char_score_group_items(
+    atom_info: dict[str, Any],
+    low_chars: Any,
+) -> list[dict[str, Any]]:
+    char_score_groups = atom_info.get("char_scores") or []
+    if not isinstance(char_score_groups, list):
+        return []
+
+    low_chars_by_group: dict[int, list[dict[str, Any]]] = {}
+    if isinstance(low_chars, list):
+        for low_char in low_chars:
+            if not isinstance(low_char, dict):
+                continue
+            group_index = _coerce_int(low_char.get("group_index"))
+            if group_index is None:
+                continue
+            low_chars_by_group.setdefault(group_index, []).append(low_char)
+
+    group_items: list[dict[str, Any]] = []
+    for group_index in sorted(low_chars_by_group):
+        if group_index < 0 or group_index >= len(char_score_groups):
+            continue
+        group = char_score_groups[group_index]
+        if not isinstance(group, dict):
+            continue
+        group_items.append({
+            "group_index": group_index,
+            "group": group,
+            "text": str(group.get("text") or ""),
+            "low_chars": low_chars_by_group[group_index],
+        })
+    return group_items
+
+
+def _coerce_int(value: Any) -> int | None:
+    try:
+        if value is None:
+            return None
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_char_score_retry_image_for_group(
+    image: Image.Image,
+    atom_info: dict[str, Any],
+    group_index: int,
+    scale: float,
+) -> tuple[Image.Image | None, dict[str, Any]]:
+    content_bbox = _extract_text_line_bbox_from_atom_info(
+        atom_info=atom_info,
+        group_index=group_index,
+        image_w=image.width,
+        image_h=image.height,
+    )
+    if content_bbox is None:
+        return None, {
+            "retry_image_transform": "crop_low_char_text_line_then_scale",
+            "retry_image_input_size": [image.width, image.height],
+            "retry_image_crop_bbox": None,
+            "retry_image_crop_size": None,
+            "retry_image_size": None,
+        }
+
+    x0, y0, x1, y1 = content_bbox
+    crop_image = image.crop((x0, y0, x1, y1))
+    retry_image = _scale_image_for_char_retry(crop_image, scale)
+    return retry_image, {
+        "retry_image_transform": "crop_low_char_text_line_then_scale",
+        "retry_image_input_size": [image.width, image.height],
+        "retry_image_crop_bbox": [x0, y0, x1, y1],
+        "retry_image_crop_size": [crop_image.width, crop_image.height],
+        "retry_image_size": [retry_image.width, retry_image.height],
+    }
+
+
+def _extract_text_line_bbox_from_atom_info(
+    atom_info: dict[str, Any],
+    group_index: int,
+    image_w: int,
+    image_h: int,
+) -> tuple[int, int, int, int] | None:
+    char_score_groups = atom_info.get("char_scores") or []
+    if not isinstance(char_score_groups, list) or group_index < 0 or group_index >= len(char_score_groups):
+        return None
+    char_score_group = char_score_groups[group_index]
+    if not isinstance(char_score_group, dict):
+        return None
+
+    bbox = _normalize_retry_content_bbox(
+        char_score_group.get("bbox"),
+        image_w=image_w,
+        image_h=image_h,
+    )
+    if bbox is None:
+        return None
+
+    x0, y0, x1, y1 = bbox
+    content_w = x1 - x0
+    content_h = y1 - y0
+    pad_x = max(2.0, content_w * 0.04)
+    pad_y = max(2.0, content_h * 0.08)
+    crop_x0 = max(0, int(math.floor(x0 - pad_x)))
+    crop_y0 = max(0, int(math.floor(y0 - pad_y)))
+    crop_x1 = min(image_w, int(math.ceil(x1 + pad_x)))
+    crop_y1 = min(image_h, int(math.ceil(y1 + pad_y)))
+    if crop_x1 <= crop_x0 or crop_y1 <= crop_y0:
+        return None
+    return crop_x0, crop_y0, crop_x1, crop_y1
+
+
+def _evaluate_native_char_score_retry_output(
+    original_group: dict[str, Any],
+    retry_output: dict[str, Any],
+    low_chars: list[dict[str, Any]],
+) -> dict[str, Any]:
+    original_text = str(original_group.get("text") or "")
+    retry_text = str(retry_output.get("content") or "").strip()
+    retry_group = _select_retry_char_score_group(retry_output)
+    retry_chars = retry_group.get("chars", []) if isinstance(retry_group, dict) else []
+    if not retry_text:
+        return {"accepted": False, "reason": "empty_native_atom_result"}
+    if retry_group is None or not isinstance(retry_chars, list):
+        return {"accepted": False, "reason": "native_retry_missing_char_scores"}
+    if len(retry_text) != len(original_text):
+        return {
+            "accepted": False,
+            "reason": "native_retry_text_length_changed",
+            "source_text": original_text,
+            "retry_text": retry_text,
+        }
+
+    low_index_set: set[int] = set()
+    for low_char in low_chars:
+        index = _coerce_int(low_char.get("index")) if isinstance(low_char, dict) else None
+        if index is not None:
+            low_index_set.add(index)
+    if not low_index_set:
+        return {"accepted": False, "reason": "native_retry_missing_low_char_index"}
+
+    changed_non_low_indices = [
+        index
+        for index, (source_char, retry_char) in enumerate(zip(original_text, retry_text))
+        if index not in low_index_set and source_char != retry_char
+    ]
+    if changed_non_low_indices:
+        return {
+            "accepted": False,
+            "reason": "native_retry_non_low_char_changed",
+            "changed_non_low_indices": changed_non_low_indices[:MAX_LOW_CHAR_DEBUG_ITEMS],
+            "source_text": original_text,
+            "retry_text": retry_text,
+        }
+
+    retry_chars_by_index: dict[int, dict[str, Any]] = {}
+    for retry_char in retry_chars:
+        if not isinstance(retry_char, dict):
+            continue
+        index = _coerce_int(retry_char.get("index"))
+        if index is not None:
+            retry_chars_by_index[index] = retry_char
+
+    comparisons: list[dict[str, Any]] = []
+    original_scores: list[float] = []
+    retry_scores: list[float] = []
+    for low_char in low_chars:
+        if not isinstance(low_char, dict):
+            continue
+        index = _coerce_int(low_char.get("index"))
+        if index is None or index not in retry_chars_by_index:
+            continue
+        original_score = _coerce_float(low_char.get("score"))
+        retry_char = retry_chars_by_index[index]
+        retry_score = _coerce_float(retry_char.get("score"))
+        if original_score is None or retry_score is None:
+            continue
+        original_scores.append(original_score)
+        retry_scores.append(retry_score)
+        comparisons.append({
+            "index": index,
+            "source_char": low_char.get("char"),
+            "retry_char": retry_char.get("char"),
+            "source_score": original_score,
+            "retry_score": retry_score,
+            "improved": retry_score > original_score,
+        })
+
+    if not comparisons:
+        return {
+            "accepted": False,
+            "reason": "native_retry_no_comparable_low_char_score",
+            "source_text": original_text,
+            "retry_text": retry_text,
+        }
+
+    source_min_score = min(original_scores)
+    retry_min_score = min(retry_scores)
+    if retry_min_score <= source_min_score:
+        return {
+            "accepted": False,
+            "reason": "native_retry_low_char_score_not_improved",
+            "source_text": original_text,
+            "retry_text": retry_text,
+            "source_low_min_score": source_min_score,
+            "retry_low_min_score": retry_min_score,
+            "score_comparisons": comparisons[:MAX_LOW_CHAR_DEBUG_ITEMS],
+        }
+
+    return {
+        "accepted": True,
+        "reason": "native_retry_low_char_score_improved",
+        "source_text": original_text,
+        "retry_text": retry_text,
+        "source_low_min_score": source_min_score,
+        "retry_low_min_score": retry_min_score,
+        "score_comparisons": comparisons[:MAX_LOW_CHAR_DEBUG_ITEMS],
+    }
+
+
+def _select_retry_char_score_group(retry_output: dict[str, Any]) -> dict[str, Any] | None:
+    char_score_groups = retry_output.get("char_scores") or []
+    if not isinstance(char_score_groups, list):
+        return None
+    valid_groups = [group for group in char_score_groups if isinstance(group, dict)]
+    if not valid_groups:
+        return None
+    if len(valid_groups) == 1:
+        return valid_groups[0]
+    retry_content = str(retry_output.get("content") or "").strip()
+    for group in valid_groups:
+        if str(group.get("text") or "").strip() == retry_content:
+            return group
+    return max(valid_groups, key=lambda group: len(str(group.get("text") or "")))
+
+
+def _build_native_retry_char_score_group(
+    original_group: dict[str, Any],
+    retry_output: dict[str, Any],
+) -> dict[str, Any]:
+    retry_group = _select_retry_char_score_group(retry_output) or {}
+    updated_group = dict(original_group)
+    updated_group["text"] = str(retry_output.get("content") or retry_group.get("text") or "").strip()
+    updated_group["score"] = _coerce_float(retry_output.get("score")) or _coerce_float(retry_group.get("score"))
+    updated_group["chars"] = retry_group.get("chars") or []
+    updated_group["timesteps"] = retry_group.get("timesteps") or []
+    updated_group["total_steps"] = retry_group.get("total_steps")
+    updated_group["effective_col_num"] = retry_group.get("effective_col_num")
+    # 保留原始文本行 bbox，避免把 retry crop 内的局部坐标误写回 block 坐标系。
+    updated_group["bbox"] = original_group.get("bbox")
+    return updated_group
+
+
+def _replace_atom_char_score_group(
+    atom_info: dict[str, Any],
+    group_index: int,
+    updated_group: dict[str, Any],
+) -> bool:
+    char_score_groups = atom_info.get("char_scores")
+    if not isinstance(char_score_groups, list) or group_index < 0 or group_index >= len(char_score_groups):
+        return False
+    char_score_groups[group_index] = updated_group
+    return True
+
+
+def _rebuild_text_atom_info_from_char_scores(atom_info: dict[str, Any]) -> None:
+    char_score_groups = atom_info.get("char_scores") or []
+    if not isinstance(char_score_groups, list):
+        return
+
+    raw_texts: list[str] = []
+    raw_scores: list[float] = []
+    for group in char_score_groups:
+        if not isinstance(group, dict):
+            continue
+        text = str(group.get("text") or "")
+        if text:
+            raw_texts.append(text)
+        score = _coerce_float(group.get("score"))
+        if score is not None:
+            raw_scores.append(score)
+
+    atom_info["raw_texts"] = raw_texts
+    atom_info["raw_scores"] = raw_scores
+    atom_info["content"] = "\n".join(raw_texts).strip()
+    atom_info["score"] = sum(raw_scores) / len(raw_scores) if raw_scores else 0.0
+
+
+def _build_char_score_retry_image(
+    image: Image.Image,
+    atom_info: dict[str, Any],
+    scale: float,
+) -> tuple[Image.Image, dict[str, Any]]:
+    content_bbox = _extract_text_content_bbox_from_atom_info(
+        atom_info=atom_info,
+        image_w=image.width,
+        image_h=image.height,
+    )
+    if content_bbox is not None:
+        x0, y0, x1, y1 = content_bbox
+        crop_image = image.crop((x0, y0, x1, y1))
+        retry_image = _scale_image_for_char_retry(crop_image, scale)
+        return retry_image, {
+            "retry_image_transform": "crop_text_content_then_scale",
+            "retry_image_input_size": [image.width, image.height],
+            "retry_image_crop_bbox": [x0, y0, x1, y1],
+            "retry_image_crop_size": [crop_image.width, crop_image.height],
+            "retry_image_size": [retry_image.width, retry_image.height],
+        }
+
+    retry_image = _scale_image_for_char_retry(image, scale)
+    return retry_image, {
+        "retry_image_transform": "scale_full_block_fallback",
+        "retry_image_input_size": [image.width, image.height],
+        "retry_image_crop_bbox": None,
+        "retry_image_crop_size": [image.width, image.height],
+        "retry_image_size": [retry_image.width, retry_image.height],
+    }
+
+
+def _extract_text_content_bbox_from_atom_info(
+    atom_info: dict[str, Any],
+    image_w: int,
+    image_h: int,
+) -> tuple[int, int, int, int] | None:
+    char_score_groups = atom_info.get("char_scores") or []
+    if not isinstance(char_score_groups, list):
+        return None
+
+    bboxes: list[tuple[float, float, float, float]] = []
+    for char_score_group in char_score_groups:
+        if not isinstance(char_score_group, dict):
+            continue
+        bbox = _normalize_retry_content_bbox(
+            char_score_group.get("bbox"),
+            image_w=image_w,
+            image_h=image_h,
+        )
+        if bbox is not None:
+            bboxes.append(bbox)
+
+    if not bboxes:
+        return None
+
+    x0 = min(item[0] for item in bboxes)
+    y0 = min(item[1] for item in bboxes)
+    x1 = max(item[2] for item in bboxes)
+    y1 = max(item[3] for item in bboxes)
+    if x1 <= x0 or y1 <= y0:
+        return None
+
+    content_w = x1 - x0
+    content_h = y1 - y0
+    pad_x = max(4.0, content_w * 0.12)
+    pad_y = max(4.0, content_h * 0.35)
+    crop_x0 = max(0, int(math.floor(x0 - pad_x)))
+    crop_y0 = max(0, int(math.floor(y0 - pad_y)))
+    crop_x1 = min(image_w, int(math.ceil(x1 + pad_x)))
+    crop_y1 = min(image_h, int(math.ceil(y1 + pad_y)))
+    if crop_x1 <= crop_x0 or crop_y1 <= crop_y0:
+        return None
+    return crop_x0, crop_y0, crop_x1, crop_y1
+
+
+def _normalize_retry_content_bbox(
+    bbox: Any,
+    image_w: int,
+    image_h: int,
+) -> tuple[float, float, float, float] | None:
+    if isinstance(bbox, np.ndarray):
+        bbox = bbox.tolist()
+    if not isinstance(bbox, (list, tuple)):
+        return None
+
+    if len(bbox) == 4 and all(isinstance(v, (int, float)) for v in bbox):
+        x0, y0, x1, y1 = [float(v) for v in bbox]
+        if max(x0, y0, x1, y1) <= 1.0:
+            x0 *= image_w
+            x1 *= image_w
+            y0 *= image_h
+            y1 *= image_h
+        return _clamp_retry_content_bbox(x0, y0, x1, y1, image_w, image_h)
+
+    points: list[tuple[float, float]] = []
+    for item in bbox:
+        if isinstance(item, np.ndarray):
+            item = item.tolist()
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        x = _coerce_float(item[0])
+        y = _coerce_float(item[1])
+        if x is None or y is None:
+            continue
+        points.append((x, y))
+
+    if not points:
+        return None
+
+    xs = [point[0] for point in points]
+    ys = [point[1] for point in points]
+    x0 = min(xs)
+    y0 = min(ys)
+    x1 = max(xs)
+    y1 = max(ys)
+    if max(abs(x0), abs(y0), abs(x1), abs(y1)) <= 1.0:
+        x0 *= image_w
+        x1 *= image_w
+        y0 *= image_h
+        y1 *= image_h
+    return _clamp_retry_content_bbox(x0, y0, x1, y1, image_w, image_h)
+
+
+def _clamp_retry_content_bbox(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    image_w: int,
+    image_h: int,
+) -> tuple[float, float, float, float] | None:
+    x0 = max(0.0, min(float(image_w), x0))
+    y0 = max(0.0, min(float(image_h), y0))
+    x1 = max(0.0, min(float(image_w), x1))
+    y1 = max(0.0, min(float(image_h), y1))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return x0, y0, x1, y1
+
+
+def _scale_image_for_char_retry(image: Image.Image, scale: float) -> Image.Image:
+    safe_scale = max(1.0, float(scale))
+    if safe_scale <= 1.0:
+        return image
+    new_w = max(1, int(math.ceil(image.width * safe_scale)))
+    new_h = max(1, int(math.ceil(image.height * safe_scale)))
+    return image.resize((new_w, new_h), Image.Resampling.BICUBIC)
+
+
+def _dump_char_score_retry_images(
+    targets: list[InferTarget],
+    candidate_indices: list[int],
+    retry_images: list[Image.Image],
+    retry_scale: float,
+) -> dict[int, str]:
+    dumped_paths: dict[int, str] = {}
+    try:
+        CHAR_SCORE_RETRY_DEBUG_DUMP_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "创建 char_score_retry 调试图片目录失败: dir={}, error={}",
+            CHAR_SCORE_RETRY_DEBUG_DUMP_DIR,
+            exc,
+        )
+        return dumped_paths
+
+    run_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:8]}"
+    for pos, target_index in enumerate(candidate_indices):
+        if pos >= len(retry_images) or target_index >= len(targets):
+            continue
+        target = targets[target_index]
+        image = retry_images[pos]
+        safe_key = _safe_filename_part(target.key, max_len=80)
+        scale_text = str(float(retry_scale)).replace(".", "p")
+        file_name = (
+            f"char_retry_{run_id}_{pos:04d}_idx{target_index}_"
+            f"p{target.page_idx}_{target.block_type}_{safe_key}_"
+            f"{image.width}x{image.height}_scale{scale_text}.png"
+        )
+        output_path = CHAR_SCORE_RETRY_DEBUG_DUMP_DIR / file_name
+        try:
+            image.save(output_path)
+            dumped_paths[target_index] = str(output_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "保存 char_score_retry 调试图片失败: path={}, error={}",
+                output_path,
+                exc,
+            )
+
+    if dumped_paths:
+        logger.info(
+            "custom vlm layout saved char score retry debug images: total={}, dir={}",
+            len(dumped_paths),
+            CHAR_SCORE_RETRY_DEBUG_DUMP_DIR,
+        )
+    return dumped_paths
+
+
+def _dump_native_char_score_retry_images(
+    targets: list[InferTarget],
+    retry_items: list[dict[str, Any]],
+    retry_scale: float,
+) -> None:
+    try:
+        CHAR_SCORE_RETRY_DEBUG_DUMP_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "创建 char_score_retry 调试图片目录失败: dir={}, error={}",
+            CHAR_SCORE_RETRY_DEBUG_DUMP_DIR,
+            exc,
+        )
+        return
+
+    run_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:8]}"
+    dumped_count = 0
+    scale_text = str(float(retry_scale)).replace(".", "p")
+    for pos, retry_item in enumerate(retry_items):
+        target_index = int(retry_item.get("target_index", -1))
+        group_index = int(retry_item.get("group_index", -1))
+        if target_index < 0 or target_index >= len(targets):
+            continue
+        image = retry_item.get("image")
+        retry_info = retry_item.get("retry_info")
+        if not isinstance(image, Image.Image) or not isinstance(retry_info, dict):
+            continue
+
+        target = targets[target_index]
+        safe_key = _safe_filename_part(target.key, max_len=80)
+        file_name = (
+            f"char_retry_{run_id}_{pos:04d}_idx{target_index}_g{group_index}_"
+            f"p{target.page_idx}_{target.block_type}_{safe_key}_"
+            f"{image.width}x{image.height}_scale{scale_text}.png"
+        )
+        output_path = CHAR_SCORE_RETRY_DEBUG_DUMP_DIR / file_name
+        try:
+            image.save(output_path)
+            retry_info["retry_image_path"] = str(output_path)
+            dumped_count += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "保存 char_score_retry 调试图片失败: path={}, error={}",
+                output_path,
+                exc,
+            )
+
+    if dumped_count:
+        logger.info(
+            "custom vlm layout saved native char score retry debug images: total={}, dir={}",
+            dumped_count,
+            CHAR_SCORE_RETRY_DEBUG_DUMP_DIR,
+        )
+
+
+def _safe_filename_part(value: Any, max_len: int = 120) -> str:
+    text = str(value or "").strip()
+    safe_text = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in text)
+    safe_text = safe_text.strip("_")
+    if not safe_text:
+        safe_text = "unnamed"
+    return safe_text[:max(1, int(max_len))]
 
 
 def _count_target_types(targets: list[InferTarget]) -> dict[str, int]:

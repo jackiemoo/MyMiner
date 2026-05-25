@@ -107,12 +107,17 @@ tail -f logs/api.log
 
 - `files`: pdf/图片文件
 - `lang` / `lang_list`: 语言；其中 `lang_list` 支持 JSON 数组字符串或逗号分隔字符串
-- `vlm_backend`: 当前可选 `auto-engine` / `http-client` / `vllm-engine` / `lmdeploy-engine` / `transformers` / `mlx-engine`
+- `vlm_backend`: 当前可选 `auto-engine` / `http-client` / `vllm-engine` / `lmdeploy-engine`，默认 `http-client`
 - `vlm_model_path`: 本地 VLM 模型目录
-- `vlm_server_url`: 远程 VLM 服务地址
+- `vlm_server_url`: 远程 VLM 服务地址，默认 `http://127.0.0.1:8001`
 - `text_score_threshold`: 文本块低分阈值
 - `table_score_threshold`: 表格块低分阈值
 - `equation_score_threshold`: 公式块低分阈值
+- `char_score_threshold`: 文本 OCR 字符级低分阈值，任一字符低于该值会触发 block 放大重识别（默认 `0.9`）
+- `char_score_retry_scale`: 字符低分触发后 block 图片额外放大倍数（默认 `2.0`）
+- `char_score_retry_model`: 字符低分重识别模型，支持 `inner_vlm` / `fallback_model` / `native`（默认 `inner_vlm`）；`fallback_model` 使用 `fallback_model_url` 等外部模型配置，`native` 继续使用 pipeline atom OCR
+- `char_score_retry_chars`: 字符低分重试触发字符集合，使用英文逗号分隔（默认 `0,O,o,1,I,l`）；为空表示任意有效低分字符都触发
+- `char_score_retry_dump_enable`: 是否保存字符低分重识别的临时放大图到 `/tmp/char_score_retry_image`（默认 `false`）
 - `enable_fallback`: 是否启用 fallback
 - `fallback_backend`: 当前支持 `none` / `ocr` / `qwen`
 - `fallback_model_url`: Qwen 兼容 fallback 服务地址（`fallback_backend=qwen` 时必填）
@@ -127,9 +132,10 @@ tail -f logs/api.log
 默认策略：
 - `header/footer/page_number/page_footnote` 不参与原子 OCR 评分，也不会进入 qwen fallback。
 - qwen fallback 默认仅对 `text/title/ref_text/list/index` 这类正文相关块生效。
+- 字符级低分放大重识别第一版仅对文本 OCR 生效；当 `char_score_retry_model=inner_vlm` 时复用当前内置 VLM，当设置为 `fallback_model` 时复用 OpenAI 兼容 fallback 模型配置，当设置为 `native` 时继续使用 pipeline atom OCR。
 - 原子 OCR 评分已改为批处理，减少逐块串行开销。
 - 当前实现不再先执行原生完整 two-step，而是先做 layout_detect，再由自定义链路执行 block content 提取与打分。
-返回的 `stats` 会附带 fallback 耗时统计：`fallback_batch_elapsed_ms`、`fallback_avg_elapsed_ms`、`fallback_max_elapsed_ms`；`debug_blocks` 会附带每个 block 的 `fallback_elapsed_ms`。
+返回的 `stats` 会附带 fallback 耗时统计：`fallback_batch_elapsed_ms`、`fallback_avg_elapsed_ms`、`fallback_max_elapsed_ms`；也会附带字符级放大重识别统计：`char_score_retry_candidates`、`char_score_retry_success`、`char_score_retry_elapsed_ms`。`debug_blocks` 会附带每个 block 的 `fallback_elapsed_ms` 以及字符级重识别触发信息。
 - `save_block_crops`: 是否保存送入 VLM 前的裁剪子图
 - `crop_dump_dir`: 子图保存目录
 - `enable_native_resize_preprocess`: 是否启用与 MinerU 原生一致的 `resize_by_need`
@@ -146,6 +152,9 @@ python -m mineru.custom_vlm_layout_api.example_request \
   --vlm-model-path /path/to/local/mineru-vlm \
   --text-score-threshold 0.8 \
   --table-score-threshold 0.7 \
+  --char-score-threshold 0.9 \
+  --char-score-retry-scale 2.0 \
+  --char-score-retry-model inner_vlm \
   --min-image-edge 28 \
   --max-image-edge-ratio 50 \
   --save-block-crops \

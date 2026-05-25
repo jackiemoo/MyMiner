@@ -413,6 +413,34 @@ class MagicModel:
             real_chars.append(item)
         return real_chars
 
+    def cal_real_chars(self, chars):
+        real_chars = []
+        for char_item in chars or []:
+            item = dict(char_item)
+            if item.get("bbox"):
+                item["bbox"] = list(self.cal_real_bbox(item["bbox"]))
+            if item.get("polygon"):
+                item["polygon"] = [
+                    [int(point[0] * self.width), int(point[1] * self.height)]
+                    for point in item["polygon"]
+                ]
+            real_chars.append(item)
+        return real_chars
+
+    def cal_real_chars(self, chars):
+        real_chars = []
+        for char_item in chars or []:
+            item = dict(char_item)
+            if item.get("bbox"):
+                item["bbox"] = list(self.cal_real_bbox(item["bbox"]))
+            if item.get("polygon"):
+                item["polygon"] = [
+                    [int(point[0] * self.width), int(point[1] * self.height)]
+                    for point in item["polygon"]
+                ]
+            real_chars.append(item)
+        return real_chars
+
     def get_list_blocks(self):
         return self.list_blocks
 

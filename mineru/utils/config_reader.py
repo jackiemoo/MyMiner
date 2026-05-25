@@ -125,6 +125,12 @@ def get_ocr_det_mask_inline_formula_enable(enable):
     return enable
 
 
+def get_seal_ocr_enable(enable=False):
+    enable_env = os.getenv('MINERU_SEAL_OCR_ENABLE')
+    enable = enable if enable_env is None else enable_env.lower() == 'true'
+    return enable
+
+
 def get_processing_window_size(default: int = 64) -> int:
     value = os.getenv('MINERU_PROCESSING_WINDOW_SIZE')
     if value is None:
